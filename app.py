@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# app.py - PacketCatcher main application
+# MadScan web application
 import os
 import json
 import time
@@ -9,7 +9,10 @@ import zipfile
 import secrets
 import hashlib
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
+from core import traffic
+from core.baseline import Memory, hourly_worker, WARMUP
+from core.traffic import packet_to_row
 from io import BytesIO
 from functools import wraps
 from werkzeug.utils import secure_filename
@@ -27,7 +30,7 @@ except Exception:
 
 # Scapy optional
 try:
-    from scapy.all import AsyncSniffer, rdpcap, wrpcap, get_if_list
+    from scapy.all import AsyncSniffer, rdpcap, wrpcap, get_if_list, PcapReader
     SCAPY_OK = True
 except Exception:
     SCAPY_OK = False
@@ -43,6 +46,7 @@ DB_PATH = os.path.join(BASE_DIR, "packetcatcher.db")
 STATS_PATH = os.path.join(BASE_DIR, "stats.json")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
+memory = Memory(os.path.join(BASE_DIR, ".madscan", "learning.sqlite3"))
 os.makedirs(CAP_DIR, exist_ok=True)
 os.makedirs(EXPORT_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -56,6 +60,24 @@ else:
     socketio = None
 
 # ---------- DB & Auth ----------
+@app.template_filter("utc")
+def utc(value):
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%d %b %Y · %H:%M UTC")
+
+
+@app.template_filter("capture_date")
+def capture_date(value):
+    try:
+        return datetime.strptime(value, "%Y%m%d-%H%M%S").strftime("%d %b %Y · %H:%M")
+    except (ValueError, TypeError):
+        return value
+
+
+@app.template_filter("number")
+def number(value):
+    return f"{value:,}"
+
+
 def db_conn():
     con = sqlite3.connect(DB_PATH, check_same_thread=False)
     con.row_factory = sqlite3.Row
@@ -141,14 +163,12 @@ def load_config():
         "firewall_backend": "auto",
         "allow_registration": True,
         "firewall_rules": [],
-        "thresholds": {
-            "large_packet_bytes": 100 * 1024 * 1024,
-            "conn_per_min": 100,
-            "conn_per_sec": 20
-        },
+        "thresholds": traffic.DEFAULTS.copy(),
         "last_scan": None
     }
-    return load_json_or_default(CONFIG_PATH, default)
+    cfg = load_json_or_default(CONFIG_PATH, default)
+    cfg["thresholds"] = traffic.thresholds(cfg.get("thresholds") or {})
+    return cfg
 
 def save_config(cfg):
     safe_write_json(CONFIG_PATH, cfg)
@@ -189,46 +209,34 @@ def latest_pcap_path():
     files = list_pcap_files()
     return os.path.join(CAP_DIR, files[0]) if files else None
 
-def packet_to_row(pkt):
-    # Flatten common fields for UI
+def analyze_file(path, limits, **options):
+    if not SCAPY_OK:
+        raise RuntimeError("Scapy is required to read captures")
+    with PcapReader(path) as packets:
+        return traffic.analyze(packets, limits, **options)
+
+
+def save_report(name, timestamp, iface, duration, limits):
+    # Use the saved timestamps for both views, including their PCAP precision.
+    report, sources, _, _ = analyze_file(os.path.join(CAP_DIR, name), limits)
+    stats = load_stats()
+    stats["total_packets"] = stats.get("total_packets", 0) + report["packets"]
+    stats["scan_runs"] = stats.get("scan_runs", 0) + 1
+    stats["max_packets_in_run"] = max(stats.get("max_packets_in_run", 0), report["packets"])
+    stats["rule_hits"] = stats.get("rule_hits", 0) + report["rule_count"]
+    top = sources.most_common(load_config().get("max_connections", 200))
+    stats["connections"] = [{"src": src, "count": count} for src, count in top]
+    entry = dict(time=timestamp, duration=duration, iface=iface, packets=report["packets"],
+                 file=name, limits=report["limits"], rule_count=report["rule_count"])
+    stats["history"] = [entry, *stats.get("history", [])[:199]]
+    stats["latest_report"] = dict(file=name, summary=report)
+    save_stats(stats)
     try:
-        ts = getattr(pkt, "time", None)
-    except Exception:
-        ts = None
-    try:
-        summary = pkt.summary()
-    except Exception:
-        summary = str(pkt)
-    src = ""
-    dst = ""
-    proto = "UNKNOWN"
-    plen = 0
-    try:
-        src = getattr(pkt, "src", "") or getattr(pkt, "psrc", "") or ""
-        dst = getattr(pkt, "dst", "") or getattr(pkt, "pdst", "") or ""
-    except Exception:
-        pass
-    try:
-        last = pkt.lastlayer().name if hasattr(pkt, "lastlayer") else ""
-        p = (last or "").upper()
-        if "TCP" in p: proto = "TCP"
-        elif "UDP" in p: proto = "UDP"
-        elif "ICMP" in p: proto = "ICMP"
-        elif "ARP" in p: proto = "ARP"
-        elif "DNS" in p: proto = "DNS"
-        elif "HTTP" in p: proto = "HTTP"
-        else:
-            proto = p or "UNKNOWN"
-    except Exception:
-        proto = "UNKNOWN"
-    try:
-        plen = len(bytes(pkt))
-    except Exception:
-        try:
-            plen = int(getattr(pkt, "len", 0))
-        except Exception:
-            plen = 0
-    return {"time": ts, "summary": summary, "src": str(src), "dst": str(dst), "proto": proto, "len": plen}
+        memory.capture(name, iface, duration, report)
+    except (OSError, sqlite3.Error):
+        app.logger.exception("Could not save the learning sample")
+    return report
+
 
 def export_to_csv(pcap_file, out_path):
     pkts = rdpcap(pcap_file)
@@ -258,154 +266,133 @@ JOB = {
 }
 JOB_LOCK = threading.Lock()
 STOP_EVENT = threading.Event()
-SNIFFER = None
-CAPTURED_PKTS = []
+
 
 def reset_job():
-    global JOB, SNIFFER, CAPTURED_PKTS
     with JOB_LOCK:
-        try:
-            if SNIFFER and hasattr(SNIFFER, "stop"):
-                SNIFFER.stop()
-        except Exception:
-            pass
+        if JOB["status"] == "analyzing":
+            return False
         STOP_EVENT.set()
-        JOB.update({
-            "id": None, "status": "idle", "started_at": None,
-            "duration": 0, "interface": "", "captured": 0,
-            "pcap_path": None, "error": None, "progress": 0.0
-        })
-        CAPTURED_PKTS = []
-        STOP_EVENT.clear()
+        JOB.update(id=None, status="idle", started_at=None, duration=0, interface="",
+                   captured=0, pcap_path=None, error=None, progress=0.0)
+        return True
 
-def start_scan_thread(iface: str, duration_s: int):
-    global JOB, SNIFFER, CAPTURED_PKTS
-    if not SCAPY_OK:
-        with JOB_LOCK:
-            JOB["status"] = "error"
-            JOB["error"] = "scapy not available"
-        if socketio:
-            socketio.emit("scan_complete", JOB)
-        return
 
-    CAPTURED_PKTS = []
-    start = time.time()
-    end_time = start + duration_s
-    thresholds = get_thresholds()
-
-    def on_pkt(pkt):
-        CAPTURED_PKTS.append(pkt)
-        with JOB_LOCK:
-            JOB["captured"] = len(CAPTURED_PKTS)
-            elapsed = max(0.0, time.time() - start)
-            JOB["progress"] = min(100.0, (elapsed / max(1.0, duration_s)) * 100.0)
-        if socketio:
-            socketio.emit("scan_progress", {"captured": JOB["captured"], "progress": JOB["progress"]})
-
+def start_scan_thread(iface, duration_s, job_id, stop):
+    # An old worker must never publish a partial record after reset or restart.
+    packets = []
+    limits = get_thresholds()
     try:
-        SNIFFER = AsyncSniffer(iface=iface or None, prn=on_pkt, store=True)
-        SNIFFER.start()
-        with JOB_LOCK:
-            JOB["status"] = "running"
-        while time.time() < end_time:
-            if STOP_EVENT.is_set():
+        if not SCAPY_OK:
+            raise RuntimeError("Scapy is not available")
+        sniffer = AsyncSniffer(iface=iface or None, prn=packets.append, store=False)
+        started = time.monotonic()
+        sniffer.start()
+        try:
+            while not stop.wait(0.35):
+                elapsed = time.monotonic() - started
+                if elapsed >= duration_s:
+                    break
                 with JOB_LOCK:
-                    JOB["status"] = "killed"
-                break
-            with JOB_LOCK:
-                elapsed = max(0.0, time.time() - start)
-                JOB["progress"] = min(100.0, (elapsed / max(1.0, duration_s)) * 100.0)
-            if socketio:
-                socketio.emit("scan_progress", {"captured": JOB["captured"], "progress": JOB["progress"]})
-            time.sleep(0.35)
-    except Exception as e:
+                    if JOB["id"] != job_id:
+                        return
+                    JOB.update(captured=len(packets), progress=100 * elapsed / duration_s)
+                    progress = dict(captured=len(packets), progress=JOB["progress"])
+                if socketio:
+                    socketio.emit("scan_progress", progress)
+        finally:
+            sniffer.stop()
         with JOB_LOCK:
-            JOB["status"] = "error"
-            JOB["error"] = str(e)
+            if stop.is_set() or JOB["id"] != job_id:
+                return
+            JOB.update(status="analyzing", captured=len(packets), progress=100.0)
+            progress = JOB.copy()
         if socketio:
-            socketio.emit("scan_complete", JOB)
-        return
-    finally:
-        try:
-            if SNIFFER:
-                SNIFFER.stop()
-        except Exception:
-            pass
-
+            socketio.emit("scan_progress", progress)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        name = f"scan-{ts}-{job_id}.pcap"
+        wrpcap(os.path.join(CAP_DIR, name), packets)
+        packets.clear()
+        report = save_report(name, ts, iface or "default", duration_s, limits)
+        final = dict(status="done", pcap_path=name, progress=100.0, captured=report["packets"])
+    except Exception as exc:
+        app.logger.exception("Scan failed")
+        final = dict(status="error", error=str(exc))
     with JOB_LOCK:
-        status = JOB["status"]
-    if status == "killed":
-        if socketio:
-            socketio.emit("scan_complete", JOB)
-        return
-
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    pcap_name = f"scan-{ts}.pcap"
-    pcap_path = os.path.join(CAP_DIR, pcap_name)
-    try:
-        wrpcap(pcap_path, CAPTURED_PKTS)
-    except Exception as e:
-        with JOB_LOCK:
-            JOB["status"] = "error"
-            JOB["error"] = "failed to write pcap: " + str(e)
-        if socketio:
-            socketio.emit("scan_complete", JOB)
-        return
-
-    thresholds = get_thresholds()
-    large_threshold = int(thresholds.get("large_packet_bytes", 100 * 1024 * 1024))
-    conn_per_min = int(thresholds.get("conn_per_min", 100))
-    conn_per_sec = int(thresholds.get("conn_per_sec", 20))
-
-    suspicious_packets = 0
-    src_counts = {}
-    for p in CAPTURED_PKTS:
-        try:
-            plen = len(bytes(p))
-        except Exception:
-            plen = int(getattr(p, "len", 0) or 0)
-        if plen >= large_threshold:
-            suspicious_packets += 1
-        src = getattr(p, "src", None) or getattr(p, "psrc", "") or ""
-        if src:
-            src_counts[src] = src_counts.get(src, 0) + 1
-
-    suspicious_conn_count = 0
-    duration_minutes = max(1.0, duration_s / 60.0)
-    for src, cnt in src_counts.items():
-        per_min = cnt / duration_minutes
-        per_sec = cnt / max(1.0, duration_s)
-        if per_min >= conn_per_min or per_sec >= conn_per_sec:
-            suspicious_conn_count += 1
-
-    total_suspicious = suspicious_packets + suspicious_conn_count
-
-    stats = load_stats()
-    stats["total_packets"] = stats.get("total_packets", 0) + len(CAPTURED_PKTS)
-    stats["scan_runs"] = stats.get("scan_runs", 0) + 1
-    stats["max_packets_in_run"] = max(stats.get("max_packets_in_run", 0), len(CAPTURED_PKTS))
-    conn_rows = [{"src": k, "count": v} for k,v in sorted(src_counts.items(), key=lambda kv: kv[1], reverse=True)]
-    stats["connections"] = conn_rows[: load_config().get("max_connections", 200)]
-    stats["history"].insert(0, {"time": ts, "duration": duration_s, "iface": iface or "default", "packets": len(CAPTURED_PKTS), "file": pcap_name})
-    stats["history"] = stats["history"][:200]
-    stats["malicious"] = stats.get("malicious", 0) + total_suspicious
-    save_stats(stats)
-
-    with JOB_LOCK:
-        JOB["status"] = "done"
-        JOB["pcap_path"] = pcap_name
-        JOB["progress"] = 100.0
-        JOB["captured"] = len(CAPTURED_PKTS)
-
+        if JOB["id"] != job_id:
+            return
+        JOB.update(final)
+        result = JOB.copy()
     if socketio:
-        socketio.emit("scan_complete", JOB)
+        socketio.emit("scan_complete", result)
+
 
 # ---------- Routes ----------
 @app.route("/")
 @login_required
 def index():
     stats = load_stats()
-    return render_template("index.html", stats=stats, pcap_files=list_pcap_files(), connections=stats.get("connections", []))
+    files = list_pcap_files()
+    available = set(files)
+    history = [h for h in stats.get("history", []) if h.get("file") in available]
+    latest = history[0] if history else (dict(file=files[0]) if files else None)
+    report = None
+    event = None
+    if latest:
+        name = latest["file"]
+        cached = stats.get("latest_report", {})
+        if cached.get("file") == name:
+            report = cached["summary"]
+        else:
+            try:
+                report, _, _, _ = analyze_file(os.path.join(CAP_DIR, name),
+                                               latest.get("limits") or get_thresholds())
+            except Exception as exc:
+                flash(f"Could not read the latest capture: {exc}", "danger")
+        event = memory.for_capture(name)
+    return render_template("index.html", stats=stats, history=history[:10], latest=latest,
+                           report=report, event=event, learning=memory.status())
+
+
+@app.get("/learning")
+@login_required
+def learning():
+    page = max(1, request.args.get("page", 1, type=int))
+    pending = request.args.get("view") == "pending"
+    sample = request.args.get("sample", type=int)
+    if sample and not pending:
+        page = memory.page_for(sample)
+    events, more = memory.events(pending, page)
+    available = set(list_pcap_files())
+    for event in events:
+        event["available"] = event["reference"] in available
+    return render_template("learning.html", state=memory.status(), events=events,
+                           pending=pending, page=page, more=more, warmup=WARMUP)
+
+
+@app.post("/learning/settings")
+@admin_required
+def learning_settings():
+    action = request.form.get("action")
+    if action not in ("enable", "pause"):
+        abort(400)
+    memory.enable(action == "enable")
+    return redirect(url_for("learning"))
+
+
+@app.post("/learning/<int:event_id>/review")
+@admin_required
+def review(event_id):
+    label = request.form.get("label")
+    if label not in ("normal", "suspicious", "undo"):
+        abort(400)
+    if not memory.review(event_id, None if label == "undo" else label):
+        abort(404)
+    flash("Review saved. Future comparisons will use this feedback.", "success")
+    if request.form.get("view") == "pending":
+        return redirect(url_for("learning", view="pending"))
+    return redirect(url_for("learning", sample=event_id, _anchor=f"sample-{event_id}"))
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -528,41 +515,26 @@ def results():
             flash("No capture yet", "danger")
             return redirect(url_for("scan"))
 
-    rows = []
-    suspicious_alerts = []
+    name = os.path.basename(target)
+    history = load_stats().get("history", [])
+    saved = next((h for h in history if h.get("file") == name), {})
+    limits = saved.get("limits") or get_thresholds()
+    page = max(1, request.args.get("page", 1, type=int))
+    if proto_filter == "OTHER":
+        proto_filter = "Other"
     try:
-        pkts = rdpcap(target)
-        thresholds = get_thresholds()
-        large_threshold = int(thresholds.get("large_packet_bytes", 100 * 1024 * 1024))
-        conn_per_min = int(thresholds.get("conn_per_min", 100))
-        # compute src counts
-        src_counts = {}
-        for p in pkts:
-            src = getattr(p, "src", None) or getattr(p, "psrc", "") or ""
-            if src:
-                src_counts[src] = src_counts.get(src, 0) + 1
-        for i, p in enumerate(pkts):
-            if i > 5000:
-                break
-            r = packet_to_row(p)
-            r["idx"] = i
-            r["suspicious"] = False
-            if r["len"] >= large_threshold:
-                r["suspicious"] = True
-                suspicious_alerts.append(f"Large packet #{i}: {r['src']} -> {r['dst']} ({r['len']} bytes)")
-            if src_counts.get(r["src"], 0) >= conn_per_min:
-                r["suspicious"] = True
-                suspicious_alerts.append(f"High rate from {r['src']}: {src_counts.get(r['src'])} packets")
-            if proto_filter and r["proto"] != proto_filter:
-                continue
-            rows.append(r)
-    except Exception as e:
-        flash(f"Failed to read pcap: {e}", "danger")
-        rows = []
+        report, _, rows, total = analyze_file(target, limits, protocol=proto_filter,
+                                              page=page, include_rows=True)
+    except Exception as exc:
+        flash(f"Could not read capture: {exc}", "danger")
+        return redirect(url_for("index"))
+    pages = max(1, (total + traffic.PAGE_SIZE - 1) // traffic.PAGE_SIZE)
+    if page > pages:
+        return redirect(url_for("results", file=name, proto=proto_filter, page=pages))
+    return render_template("results.html", file=name, rows=rows, total=total, page=page,
+                           pages=pages, report=report, proto_filter=proto_filter,
+                           event=memory.for_capture(name), saved_limits=bool(saved.get("limits")))
 
-    # dedupe alerts
-    suspicious_alerts = list(dict.fromkeys(suspicious_alerts))[:30]
-    return render_template("results.html", file=os.path.basename(target), rows=rows, total=len(rows), proto_filter=proto_filter, alerts=suspicious_alerts)
 
 @app.route("/export/csv")
 @login_required
@@ -677,6 +649,7 @@ def admin_purge_pcaps():
         except Exception:
             pass
     stats = load_stats()
+    stats.pop("latest_report", None)
     stats["history"] = []
     stats["connections"] = []
     save_stats(stats)
@@ -702,17 +675,24 @@ def admin_export_logs():
 @app.route("/api/scan/start", methods=["POST"])
 @login_required
 def api_scan_start():
+    global STOP_EVENT
     data = request.get_json(silent=True) or request.form
     iface = (data.get("interface") or "").strip()
-    duration = int(data.get("duration") or 30)
-    save_last_scan(iface, duration, data.get("filter") or "")
+    try:
+        duration = int(data.get("duration") or 30)
+        if not 1 <= duration <= 86400:
+            raise ValueError
+    except (ValueError, TypeError):
+        return jsonify(ok=False, error="Invalid duration"), 400
     with JOB_LOCK:
-        if JOB["status"] == "running":
+        if JOB["status"] in ("running", "analyzing"):
             return jsonify({"ok": False, "error": "Scan already running"}), 400
+        save_last_scan(iface, duration, data.get("filter") or "")
+        STOP_EVENT = threading.Event()
         JOB.update({
             "id": secrets.token_hex(8),
             "status": "running",
-            "started_at": datetime.utcnow().isoformat(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
             "duration": duration,
             "interface": iface,
             "captured": 0,
@@ -720,7 +700,8 @@ def api_scan_start():
             "error": None,
             "progress": 0.0
         })
-    t = threading.Thread(target=start_scan_thread, args=(iface, duration), daemon=True)
+        args = (iface, duration, JOB["id"], STOP_EVENT)
+    t = threading.Thread(target=start_scan_thread, args=args, daemon=True)
     t.start()
     return jsonify({"ok": True, "job": JOB})
 
@@ -733,8 +714,8 @@ def api_scan_status():
 @app.route("/api/scan/reset", methods=["POST"])
 @login_required
 def api_scan_reset():
-    STOP_EVENT.set()
-    reset_job()
+    if not reset_job():
+        return jsonify(ok=False, error="The capture is complete. Analysis is finishing."), 409
     if socketio:
         socketio.emit("scan_complete", JOB)
     return jsonify({"ok": True, "job": JOB})
@@ -748,12 +729,15 @@ def api_thresholds():
         return jsonify({"error": "admin only"}), 403
     data = request.get_json(silent=True) or request.form
     new = get_thresholds()
-    for key in ("large_packet_bytes", "conn_per_min", "conn_per_sec"):
+    for key in traffic.DEFAULTS:
         if key in data:
             try:
-                new[key] = int(data[key])
-            except Exception:
-                pass
+                n = int(str(data[key]))
+                if n < 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return jsonify(error="Use a positive whole number for each threshold."), 400
+            new[key] = n
     set_thresholds(new)
     flash("Thresholds updated", "success")
     return jsonify(new)
@@ -802,7 +786,14 @@ if __name__ == "__main__":
         save_stats(load_stats())
     if not os.path.exists(CONFIG_PATH):
         save_config(load_config())
-    if SOCKET_IO_OK:
-        socketio.run(app, host="0.0.0.0", port=5000, debug=True)
-    else:
-        app.run(host="0.0.0.0", port=5000, debug=True)
+    worker_stop = threading.Event()
+    threading.Thread(target=hourly_worker, args=(memory, worker_stop, app.logger),
+                     name="madscan-hourly", daemon=True).start()
+    try:
+        if SOCKET_IO_OK:
+            socketio.run(app, host="127.0.0.1", port=5000, use_reloader=False,
+                         allow_unsafe_werkzeug=True)
+        else:
+            app.run(host="127.0.0.1", port=5000, use_reloader=False)
+    finally:
+        worker_stop.set()

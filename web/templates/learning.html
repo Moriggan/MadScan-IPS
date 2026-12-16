@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% from "_monitor.html" import pager %}
+{% block title %}Learning · MadScan{% endblock %}
+{% block content %}
+{% set admin = session.get('role') == 'admin' %}
+{% set view = 'pending' if pending else 'all' %}
+<div class="monitor">
+  <div class="barline">
+    <div><h1>Local learning <span class="chip {{ 'on' if state.enabled }}">{{ 'On' if state.enabled else 'Off' }}</span></h1>
+      <p>Automatic hourly reviews and completed web scans</p></div>
+    {% if admin %}
+      <form method="post" action="{{ url_for('learning_settings') }}">
+        <button class="btn btn-primary" name="action" value="{{ 'pause' if state.enabled else 'enable' }}">{{ 'Pause learning' if state.enabled else 'Enable learning' }}</button>
+      </form>
+    {% endif %}
+  </div>
+  <section class="panel">
+    <h2>{{ 'Next hourly review · ' ~ (state.started + 3600)|utc if state.enabled and state.started else ('Starting hourly review…' if state.enabled else 'Learning is off') }}</h2>
+    {% if state.error %}<p class="amber">{{ state.error }}</p>{% endif %}
+    <p>While MadScan runs, each interface gets its own hourly baseline from local packet and byte counters. Completed web scans learn separately. The first {{ warmup }} accepted samples establish a range for each stream.</p>
+    <p>Flagged examples stay out of that range. Mark an example normal to include it, or suspicious to flag similar activity. Matches are suggestions. No traffic is blocked.</p>
+    <details><summary>What stays in memory?</summary>
+      <p>The local database retains up to 720 observations per interface and stream, including rates, average packet size, timestamps, decisions and scan filenames. It stores no packet contents. Pausing preserves this history. A scan file can be removed independently.</p>
+      <p>Typical ranges use the latest 60 accepted observations. Similarity compares all three displayed measurements. Feedback affects future decisions and leaves the original assessment intact.</p>
+    </details>
+  </section>
+  <section class="panel">
+    <div class="barline">
+      <h2>Observation memory</h2>
+      <nav class="switch" aria-label="Observation view">
+        <a href="{{ url_for('learning') }}" {% if not pending %}aria-current="page"{% endif %}>All · {{ state.total }}</a>
+        <a href="{{ url_for('learning',view='pending') }}" {% if pending %}aria-current="page"{% endif %}>Review · {{ state.pending }}</a>
+      </nav>
+    </div>
+    {% for event in events %}
+    <article id="sample-{{ event.id }}" class="sample">
+      <div class="barline">
+        <h3>#{{ event.id }} · {{ event.interface }} · {{ event.stream }}</h3>
+        <span class="sub">{{ event.created|utc }}</span>
+      </div>
+      <p><b class="{{ 'aqua' if event.accepted else 'amber' }}">{{ event.verdict }}</b> &nbsp; {{ event.reason }}</p>
+      <p class="readings">{{ '%.2f'|format(event['values'][0]) }} packets/s &nbsp;·&nbsp; {{ '%.2f'|format(event['values'][1]) }} KiB/s &nbsp;·&nbsp; {{ '%.2f'|format(event['values'][2]) }} bytes/packet</p>
+      <div class="barline">
+        {% if admin %}
+        <form class="actions" method="post" action="{{ url_for('review', event_id=event.id) }}">
+          <input type="hidden" name="view" value="{{ view }}">
+          {% if event.label %}<b>Reviewed as {{ event.label }}</b>
+            <button class="btn" name="label" value="undo">Undo</button>
+          {% else %}
+            <button class="btn" name="label" value="normal">Mark normal</button>
+            <button class="btn" name="label" value="suspicious">Mark suspicious</button>
+          {% endif %}
+        </form>
+        {% elif event.label %}<b>Reviewed as {{ event.label }}</b>{% endif %}
+        {% if event.available %}<a href="{{ url_for('results', file=event.reference) }}">View capture →</a>{% endif %}
+      </div>
+    </article>
+    {% else %}<p class="empty">{{ 'No observations awaiting review.' if pending else 'No observations yet. Active interfaces and completed scans will appear here once learning is enabled.' }}</p>
+    {% endfor %}
+    {% if more or page > 1 %}
+      {{ pager(page, url_for('learning', page=page+1, view=view) if more,
+               url_for('learning', page=page-1, view=view) if page > 1) }}
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

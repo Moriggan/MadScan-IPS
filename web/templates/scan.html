@@ -39,38 +39,68 @@
 </div>
 
 <script>
-const socket = (typeof io !== 'undefined') ? io() : null;
-if (socket) {
-  socket.on('scan_progress', d => {
-    document.getElementById('bar').style.width = (d.progress || 0) + '%';
-    document.getElementById('cap').textContent = d.captured || 0;
-  });
-  socket.on('scan_complete', d => {
-    document.getElementById('status').textContent = d.status;
-    if (d.status === 'done' && d.pcap_path) {
-      setTimeout(() => { location.href = '{{ url_for("results") }}?file=' + encodeURIComponent(d.pcap_path); }, 600);
+const start = document.getElementById('start');
+const kill = document.getElementById('kill');
+const statusText = document.getElementById('status');
+let active = {{ (job.id if job.status in ['running','analyzing'] else none)|tojson }};
+function render(job) {
+  if (job.id && active && job.id !== active) return;
+  const state = job.status || 'running';
+  statusText.textContent = job.error || state;
+  document.getElementById('bar').style.width = (job.progress || 0) + '%';
+  document.getElementById('cap').textContent = job.captured || 0;
+  start.disabled = ['running','analyzing'].includes(state) || !{{ scapy_ok|tojson }};
+  kill.disabled = state !== 'running';
+  if (['done','idle','error','killed'].includes(state)) {
+    active = null;
+    if (state === 'done' && job.pcap_path) {
+      location.href = '{{ url_for("results") }}?file=' + encodeURIComponent(job.pcap_path);
     }
-  });
+  }
 }
 
-document.getElementById('start').addEventListener('click', async () => {
-  const iface = document.getElementById('iface').value;
-  const duration = document.getElementById('duration').value;
-  const res = await fetch('{{ url_for("api_scan_start") }}', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ interface: iface, duration: duration })
-  });
-  const j = await res.json();
-  if (!j.ok) alert(j.error || 'Failed to start');
+const socket = typeof io === 'undefined' ? null : io();
+if (socket) {
+  socket.on('scan_progress', render);
+  socket.on('scan_complete', render);
+}
+if (active) render({{ job|tojson }});
+// Keep an active job visible if the optional Socket.IO client is unavailable.
+setInterval(async () => {
+  if (!active) return;
+  const id = active;
+  try {
+    const job = await (await fetch('{{ url_for("api_scan_status") }}')).json();
+    if (active === id) render(job);
+  } catch {
+    statusText.textContent = 'Reconnecting…';
+  }
+}, 2500);
+
+start.addEventListener('click', async () => {
+  start.disabled = true;
+  try {
+    const res = await fetch('{{ url_for("api_scan_start") }}', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interface: document.getElementById('iface').value,
+                             duration: document.getElementById('duration').value })
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Failed to start');
+    active = data.job.id;
+    render(data.job);
+  } catch (error) {
+    statusText.textContent = error.message;
+    start.disabled = false;
+  }
 });
 
-document.getElementById('kill').addEventListener('click', async () => {
-  if (!confirm('Kill the running scan?')) return;
-  await fetch('{{ url_for("api_scan_reset") }}', { method: 'POST' });
-  document.getElementById('bar').style.width = '0%';
-  document.getElementById('cap').textContent = '0';
-  document.getElementById('status').textContent = 'idle';
+kill.addEventListener('click', async () => {
+  if (!confirm('Stop this scan?')) return;
+  const res = await fetch('{{ url_for("api_scan_reset") }}', { method: 'POST' });
+  const data = await res.json();
+  if (data.ok) render(data.job);
+  else statusText.textContent = data.error;
 });
 </script>
 {% endblock %}

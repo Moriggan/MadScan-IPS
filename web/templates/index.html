@@ -1,24 +1,82 @@
 {% extends "base.html" %}
+{% from "_monitor.html" import metrics, decision %}
+{% block title %}Overview · MadScan{% endblock %}
 {% block content %}
-<div class="container">
-  <div class="card">
-    <h1>Dashboard</h1>
-    <div class="stats">
-      <div class="stat"><div class="label">Total Packets</div><div class="value">{{ stats.total_packets }}</div></div>
-      <div class="stat"><div class="label">Scan Runs</div><div class="value">{{ stats.scan_runs }}</div></div>
-      <div class="stat"><div class="label">Suspicious</div><div class="value">{{ stats.malicious }}</div></div>
+<div class="monitor">
+  <div class="barline">
+    <div>
+      <h1>Traffic overview</h1>
+      <p>{% if latest %}Latest capture &nbsp;·&nbsp; {{ latest.time|capture_date if latest.time else latest.file }}
+        {% if latest.iface %} &nbsp;·&nbsp; {{ latest.iface }}{% endif %}
+        {% if latest.duration %} &nbsp;·&nbsp; {{ latest.duration }} s{% endif %}
+      {% else %}Your local network dashboard{% endif %}</p>
     </div>
-
-    <div style="margin-top:12px;">
-      <h3>Recent captures</h3>
-      <ul>
-        {% for h in stats.history[:10] %}
-          <li>{{ h.time }} — {{ h.file }} — {{ h.packets }} pkts - <a href="{{ url_for('results') }}?file={{ h.file }}">Open</a></li>
-        {% else %}
-          <li class="helper">No captures yet</li>
-        {% endfor %}
-      </ul>
-    </div>
+    <a href="{{ url_for('scan') }}" class="btn btn-primary"><span aria-hidden="true">＋</span> New scan</a>
   </div>
+  {% if report %}
+  {{ metrics(report) }}
+  <div class="plots">
+    <section class="panel">
+      <div class="barline">
+        <h2>Packet activity</h2>
+        <a href="{{ url_for('results', file=latest.file) }}">View results →</a>
+      </div>
+      {% if report.series %}
+        <div class="chart-info"><span>Packets / {{ report.series[0].seconds }} s</span><output id="point-info"></output></div>
+        <div id="timeline" class="activity" data-points='{{ report.series|tojson }}'></div>
+        <script defer src="{{ url_for('static', filename='js/timeline.js') }}"></script>
+        <noscript>Peak {{ report.series|map(attribute='count')|max }} packets per interval.</noscript>
+      {% else %}<p class="empty">No timestamped packets in this capture.</p>{% endif %}
+    </section>
+    <section class="panel">
+      <h2>Protocol mix</h2>
+      {% if report.packets %}
+        {% set colors = ['#53dace','#9888ff','#68a7ff','#f9b96b','#f58ea9','#66cdee','#b5dd82','#c790eb','#dad5fb','#9ba7bb'] %}
+        {% set ring = namespace(n=0, stops=[]) %}
+        {% for name, count in report.protocols.items() %}
+          {% set ring.stops=ring.stops + [colors[loop.index0] ~ ' ' ~ ring.n/report.packets*100 ~ '% ' ~ (ring.n+count)/report.packets*100 ~ '%'] %}
+          {% set ring.n=ring.n+count %}
+        {% endfor %}
+        <div class="protocols">
+          <div class="donut" aria-hidden="true" style="background:conic-gradient({{ ring.stops|join(',') }})">
+            <div><b>{{ report.protocols|length }}</b>protocols</div>
+          </div>
+          <div class="legend">
+            {% for name, count in report.protocols.items() %}
+              <a href="{{ url_for('results', file=latest.file, proto=name) }}">
+                <i style="background:{{ colors[loop.index0] }}"></i>{{ name }}
+                <b>{{ '%.1f'|format(100*count/report.packets) }}%</b>
+              </a>
+            {% endfor %}
+          </div>
+        </div>
+      {% else %}<p class="empty">No protocols observed.</p>{% endif %}
+    </section>
+  </div>
+  {{ decision(event) }}
+  {% else %}
+    <section class="panel empty"><h2>{{ 'Capture unavailable' if latest else 'Ready for your first capture' }}</h2>
+      <p>Completed scans show packet activity, protocols and rule alerts here.</p></section>
+  {% endif %}
+
+  <section class="panel learning-line">
+    <div><h2>Local learning <span class="chip {{ 'on' if learning.enabled }}">{{ 'On' if learning.enabled else 'Off' }}</span></h2>
+    <p>{{ learning.total|number }} observations &nbsp;·&nbsp; {{ learning.pending|number }} awaiting review
+    {% if learning.error %} · {{ learning.error }}{% elif learning.enabled %} · {{ 'Last hourly check ' ~ learning.checked|utc if learning.checked else 'Waiting for the first full hour' }}{% endif %}</p></div>
+    <a href="{{ url_for('learning', view='pending' if learning.pending else 'all') }}">{{ 'Review alerts' if learning.pending else 'Manage learning' }} →</a>
+  </section>
+  <section class="panel">
+    <div class="barline"><h2>Recent captures</h2><span class="sub">{{ stats.scan_runs|number }} scans · {{ stats.total_packets|number }} lifetime packets</span></div>
+    {% if history %}
+    <div class="scroll"><table class="history">
+      <thead><tr><th>Completed</th><th>Interface</th><th>Duration</th><th>Packets</th><th>Rule alerts</th><th></th></tr></thead>
+      <tbody>{% for h in history %}
+        <tr><td>{{ h.time|capture_date }}</td><td>{{ h.iface }}</td><td>{{ h.duration }} s</td>
+        <td data-unit=" packets">{{ h.packets|number }}</td><td data-unit=" alerts" class="{{ 'amber' if h.rule_count }}">{{ h.rule_count|default('—') }}</td>
+        <td><a href="{{ url_for('results', file=h.file) }}">Open →</a></td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}<p>No completed web scans in history.</p>{% endif %}
+  </section>
 </div>
 {% endblock %}
