@@ -1,0 +1,12 @@
+# Local learning data, generated captures and caches
+.madscan/
+__pycache__/
+*.py[cod]
+.venv/
+*.db
+*.sqlite3*
+captures/
+exports/
+config.json
+stats.json
+*.tmp

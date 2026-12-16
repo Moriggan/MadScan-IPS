@@ -60,19 +60,19 @@
   </div>
 
   <div class="card" style="margin-top:12px;">
-    <h3>Thresholds (suspicious)</h3>
+    <h3>Capture alert thresholds</h3>
     <form id="threshold-form">
       <div class="form-group">
         <label>Large packet threshold (bytes)</label>
-        <input name="large_packet_bytes" type="number" value="{{ thresholds.large_packet_bytes }}">
+        <input name="large_packet_bytes" type="number" min="1" required value="{{ thresholds.large_packet_bytes }}">
       </div>
       <div class="form-group">
-        <label>Connections per minute (per IP)</label>
-        <input name="conn_per_min" type="number" value="{{ thresholds.conn_per_min }}">
+        <label>Packets per UTC minute (per source)</label>
+        <input name="conn_per_min" type="number" min="1" required value="{{ thresholds.conn_per_min }}">
       </div>
       <div class="form-group">
-        <label>Connections per second (per IP)</label>
-        <input name="conn_per_sec" type="number" value="{{ thresholds.conn_per_sec }}">
+        <label>Packets per UTC second (per source)</label>
+        <input name="conn_per_sec" type="number" min="1" required value="{{ thresholds.conn_per_sec }}">
       </div>
       <div class="row"><button class="btn" type="button" id="save-thr">Save thresholds</button></div>
     </form>
@@ -97,6 +97,7 @@ document.getElementById('add-fw').addEventListener('click', async () => {
 
 document.getElementById('save-thr').addEventListener('click', async () => {
   const form = document.getElementById('threshold-form');
+  if (!form.reportValidity()) return;
   const data = new FormData(form);
   const body = {};
   data.forEach((v,k)=> body[k]=v);

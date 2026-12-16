@@ -1,0 +1,34 @@
+{% macro metrics(report) %}
+<div class="metrics">
+  {% for label, value, icon in [
+    ('Packets', report.packets|number, 'M3 6l9-4 9 4-9 4z M3 12l9 4 9-4 M3 18l9 4 9-4'),
+    ('Data volume', report.bytes|filesizeformat(true), 'M7 3v18m-4-4 4 4 4-4 M17 21V3m-4 4 4-4 4 4'),
+    ('Sources', report.source_count|number, 'M8 3h8v6H8z M3 16h7v5H3z M14 16h7v5h-7z M12 9v3 M6.5 16v-4h11v4'),
+    ('Rule alerts', report.rule_count|number, 'M12 3L2 21h20L12 3z M12 10v4 M12 17v.2')
+  ] %}
+  <div class="metric {% if loop.last and report.rule_count %}attention{% endif %}">
+    <div><span>{{ label }}</span><b>{{ value }}</b></div>
+    <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="{{ icon }}"/></svg>
+  </div>
+  {% endfor %}
+</div>
+{% endmacro %}
+
+{% macro decision(event) %}
+  {% if event %}
+    <div class="verdict">
+      <strong class="{{ 'amber' if not event.accepted else 'aqua' }}">{{ event.verdict }}</strong>
+      <span>{{ event.reason }}</span>
+      {% if event.label %}<b>Reviewed as {{ event.label }}</b>{% endif %}
+      <a href="{{ url_for('learning', sample=event.id, _anchor='sample-' ~ event.id) }}">Memory #{{ event.id }} →</a>
+    </div>
+  {% endif %}
+{% endmacro %}
+
+{% macro pager(page, next_url, prev_url) %}
+<nav class="pager" aria-label="Pages">
+  {% if prev_url %}<a class="btn" href="{{ prev_url }}">← Previous</a>{% endif %}
+  <span>Page {{ page }}</span>
+  {% if next_url %}<a class="btn" href="{{ next_url }}">Next →</a>{% endif %}
+</nav>
+{% endmacro %}

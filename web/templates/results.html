@@ -1,52 +1,55 @@
 {% extends "base.html" %}
+{% from "_monitor.html" import metrics, decision, pager %}
+{% block title %}Results · MadScan{% endblock %}
 {% block content %}
-<div class="container">
-  <h2>Results — {{ file }}</h2>
-
-  <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
-    <form method="get" action="{{ url_for('results') }}" style="display:flex;gap:8px;align-items:center;">
-      <input type="hidden" name="file" value="{{ file }}">
-      <label>Protocol:</label>
-      <select name="proto" onchange="this.form.submit()">
-        <option value="">All</option>
-        {% for p in ['TCP','UDP','ICMP','DNS','HTTP','ARP','RDP'] %}
-          <option value="{{ p }}" {% if proto_filter==p %}selected{% endif %}>{{ p }}</option>
-        {% endfor %}
-      </select>
-    </form>
-
-    <div style="margin-left:auto">
-      <a class="btn" href="{{ url_for('export_csv') }}?file={{ file }}">Export CSV</a>
-      <a class="btn" href="{{ url_for('export_json') }}?file={{ file }}">Export JSON</a>
-      <a class="btn" href="{{ url_for('export_pcap') }}?file={{ file }}">Download PCAP</a>
+<div class="monitor">
+  <div class="barline">
+    <div><h1>Capture results</h1><p>{{ file }}</p></div>
+    <div class="actions">
+      {% for kind in ['csv', 'json', 'pcap'] %}
+        <a class="btn" href="{{ url_for('export_' ~ kind, file=file) }}">↓ {{ kind|upper }}</a>
+      {% endfor %}
     </div>
   </div>
-
-  <div id="alerts">
-    {% if alerts %}
-      <div class="alert danger"><strong>Alerts:</strong><ul>
-        {% for a in alerts %}<li>{{ a }}</li>{% endfor %}
-      </ul></div>
+  {{ metrics(report) }}
+  {{ decision(event) }}
+  <section class="panel">
+    <div class="barline"><h2>Rule alerts · {{ report.rule_count|number }}</h2>
+      <span class="sub">Whole capture · {{ 'Saved' if saved_limits else 'Current' }} limits</span></div>
+    <p>Per source &nbsp;·&nbsp; {{ report.limits.conn_per_sec }} packets/s &nbsp;·&nbsp; {{ report.limits.conn_per_min }} packets/min &nbsp;·&nbsp; per packet {{ report.limits.large_packet_bytes|number }} bytes</p>
+    {% if report.untimed %}<p class="amber">{{ report.untimed }} packets without usable timestamps excluded from rate checks.</p>{% endif %}
+    {% if report.alerts %}
+      <div class="scroll"><table>
+        <thead><tr><th>Window start (UTC)</th><th>Source</th><th>Observed</th><th>Limit</th></tr></thead>
+        <tbody>{% for a in report.alerts %}<tr><td>{{ a.time }}</td><td>{{ a.source or 'Unknown' }}</td>
+          <td class="amber">{{ a.observed|number }} {{ a.metric }}</td><td>{{ a.limit|number }} {{ a.metric }}</td></tr>{% endfor %}</tbody>
+      </table></div>
+      {% if report.rule_count > report.alerts|length %}<p>Showing {{ report.alerts|length }} of {{ report.rule_count|number }} alerts.</p>{% endif %}
+    {% else %}<p>No thresholds reached.</p>{% endif %}
+  </section>
+  <section class="panel">
+    <div class="barline">
+      <h2>Packets · {{ total|number }} matching</h2>
+      <form class="actions" method="get">
+        <input type="hidden" name="file" value="{{ file }}">
+        <label for="proto">Protocol</label>
+        <select name="proto" id="proto">
+          <option value="">All</option>
+          {% for p in report.protocols %}<option {% if proto_filter==p %}selected{% endif %}>{{ p }}</option>{% endfor %}
+        </select><button type="submit" class="btn">Apply</button>
+      </form>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>#</th><th>Time (UTC)</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Bytes</th><th>Summary</th></tr></thead>
+      <tbody>{% for r in rows %}
+        <tr class="{{ 'hit' if r.suspicious }}"><td>{{ r.idx }}{% if r.suspicious %} · Alert{% endif %}</td>
+          <td>{{ r.clock }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td>{{ r.proto }}</td><td>{{ r.len }}</td><td class="wrap">{{ r.summary }}</td></tr>
+      {% else %}<tr><td colspan="7">No matching packets.</td></tr>{% endfor %}</tbody>
+    </table></div>
+    {% if pages > 1 %}
+      {{ pager(page, url_for('results', file=file, proto=proto_filter, page=page+1) if page < pages,
+               url_for('results', file=file, proto=proto_filter, page=page-1) if page > 1) }}
     {% endif %}
-  </div>
-
-  <table class="table table-striped table-hover">
-    <thead>
-      <tr><th>#</th><th>Time</th><th>Src</th><th>Dst</th><th>Proto</th><th>Len</th><th>Summary</th></tr>
-    </thead>
-    <tbody>
-      {% for r in rows %}
-        <tr style="{% if r.suspicious %}background: rgba(239,71,111,0.08);{% endif %}">
-          <td>{{ r.idx }}</td>
-          <td>{{ r.time }}</td>
-          <td>{{ r.src }}</td>
-          <td>{{ r.dst }}</td>
-          <td>{{ r.proto }}</td>
-          <td>{{ r.len }}</td>
-          <td>{{ r.summary }}</td>
-        </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  </section>
 </div>
 {% endblock %}

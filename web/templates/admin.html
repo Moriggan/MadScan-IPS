@@ -49,9 +49,9 @@
       <h3>Stats</h3>
       <div class="stat"><div class="label">Total Packets</div><div class="value">{{ stats.total_packets }}</div></div>
       <div class="stat"><div class="label">Scan Runs</div><div class="value">{{ stats.scan_runs }}</div></div>
-      <div class="stat"><div class="label">Suspicious</div><div class="value">{{ stats.malicious }}</div></div>
+      <div class="stat"><div class="label">Rule alerts since upgrade</div><div class="value">{{ stats.rule_hits|default(0) }}</div></div>
 
-      <h3 style="margin-top:12px;">Live connections (top recent)</h3>
+      <h3 style="margin-top:12px;">Top sources in last scan</h3>
       <div style="max-height:220px;overflow:auto;">
         <ul>
           {% for c in live_connections %}
