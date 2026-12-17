@@ -4,7 +4,7 @@ A local Flask dashboard for reviewing network activity, saved captures and unusu
 
 ## Dashboard
 
-- **Overview** shows the latest web capture, an interactive timeline, protocol shares, recent scans and the number of observations awaiting review.
+- **Overview** and **Results** open the most recently modified PCAP, including tray captures. Overview shows its timeline and protocol shares. The recent scans table and lifetime totals cover web scans only.
 - **Results** shows capture-wide alerts and a packet table with protocol filters. Follow a protocol from Overview or use the selector in Results. Filters apply before pagination. CSV, JSON and PCAP exports cover the whole capture.
 - **Learning** manages an optional local baseline and a review queue. No pretrained model, API key or cloud service is required.
 - **Config** manages alert thresholds and stored firewall preferences. Saving preferences or labeling traffic does not apply firewall rules.

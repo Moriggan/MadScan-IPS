@@ -198,12 +198,25 @@ def save_stats(s):
 
 # ---------- PCAP helpers ----------
 def list_pcap_files():
+    entries = []
     try:
-        files = [f for f in os.listdir(CAP_DIR) if f.lower().endswith(".pcap")]
-    except Exception:
-        files = []
-    files.sort(key=lambda x: os.path.getmtime(os.path.join(CAP_DIR, x)), reverse=True)
-    return files
+        with os.scandir(CAP_DIR) as directory:
+            for entry in directory:
+                if not entry.name.lower().endswith(".pcap"):
+                    continue
+                try:
+                    if entry.is_file():
+                        entries.append((entry.stat().st_mtime_ns, entry.name))
+                except OSError:
+                    continue  # A missing or unreadable file should not hide the others.
+    except OSError:
+        return []
+    # Use the filename as a stable tie-breaker across independent page loads.
+    return [name for _, name in sorted(entries, reverse=True)]
+
+
+def capture_metadata(history, name):
+    return next((h for h in history if h.get("file") == name), {"file": name})
 
 def latest_pcap_path():
     files = list_pcap_files()
@@ -335,7 +348,7 @@ def index():
     files = list_pcap_files()
     available = set(files)
     history = [h for h in stats.get("history", []) if h.get("file") in available]
-    latest = history[0] if history else (dict(file=files[0]) if files else None)
+    latest = capture_metadata(history, files[0]) if files else None
     report = None
     event = None
     if latest:
@@ -517,7 +530,7 @@ def results():
 
     name = os.path.basename(target)
     history = load_stats().get("history", [])
-    saved = next((h for h in history if h.get("file") == name), {})
+    saved = capture_metadata(history, name)
     limits = saved.get("limits") or get_thresholds()
     page = max(1, request.args.get("page", 1, type=int))
     if proto_filter == "OTHER":
