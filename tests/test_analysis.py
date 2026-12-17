@@ -1,5 +1,6 @@
 """Offline fixtures only. No capture device, network access or user database needed."""
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -197,6 +198,46 @@ class WebTests(unittest.TestCase):
         self.client.post("/learning/settings",data={"action":"enable"})
         self.assertFalse(web.memory.status()["enabled"])
         self.assertNotIn(b"Enable learning",self.client.get("/learning").data)
+
+    def test_newer_tray_capture_supersedes_cached_web_scan_on_overview(self):
+        web_scan = self.root / "web.pcap"
+        tray = self.root / "20261217_080000_agent.pcap"
+        wrpcap(str(web_scan), [packet(0), packet(1)])
+        web.save_report(web_scan.name, "20261217-070000", "lan", 30, {})
+        wrpcap(str(tray), [packet(10, udp=True)])
+        os.utime(web_scan, (100, 100))
+        os.utime(tray, (200, 200))
+        web.memory.enable(True)
+
+        self.assertIn(tray.name, self.client.get("/results").get_data(as_text=True))
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn(f'href="/results?file={tray.name}"', overview)
+        self.assertIn("proto=UDP", overview)
+        self.assertNotIn("proto=TCP", overview)
+        self.assertIn('href="/results?file=web.pcap"', overview)
+        self.assertEqual(web.load_stats()["scan_runs"], 1)
+        self.assertEqual(web.memory.status()["total"], 0)
+
+    def test_capture_order_ignores_directories_and_breaks_timestamp_ties(self):
+        (self.root / "folder.pcap").mkdir()
+        for name in ("a.pcap", "b.PCAP"):
+            wrpcap(str(self.root / name), [packet(1)])
+            os.utime(self.root / name, (100, 100))
+        self.assertEqual(web.list_pcap_files(), ["b.PCAP", "a.pcap"])
+        self.assertEqual(web.latest_pcap_path(), str(self.root / "b.PCAP"))
+
+    def test_latest_file_uses_its_own_saved_thresholds(self):
+        for name, limit in (("first.pcap", 2), ("second.pcap", 10)):
+            wrpcap(str(self.root / name), [packet(0), packet(0.5)])
+            web.save_report(name, "20261217-070000", "lan", 30, {"conn_per_sec": limit})
+        os.utime(self.root / "first.pcap", (200, 200))
+        os.utime(self.root / "second.pcap", (100, 100))
+
+        results = self.client.get("/results").get_data(as_text=True)
+        self.assertIn("Rule alerts · 1", results)
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("file=first.pcap&amp;proto=TCP", overview)
+        self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
 
     def test_legacy_capture_and_empty_capture(self):
         wrpcap(str(self.root/"legacy.pcap"), [packet(5)])
