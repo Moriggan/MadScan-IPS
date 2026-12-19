@@ -1,7 +1,8 @@
 """Shared, offline capture analysis. All time buckets are aligned to UTC."""
 from collections import Counter
 from datetime import datetime, timezone
-from math import isfinite
+from decimal import Decimal
+from math import inf, isfinite, nextafter
 
 DEFAULTS = {"conn_per_sec": 20, "conn_per_min": 100, "large_packet_bytes": 100 * 1024**2}
 PAGE_SIZE = 100
@@ -28,7 +29,12 @@ def fields(pkt):
     proto = next((k for k in ("DNS", "HTTP", "ARP", "ICMP", "TCP", "UDP", "IPv6", "IP")
                   if pkt.haslayer(k)), "Other")
     try:
-        timestamp = float(pkt.time)
+        raw_time = pkt.time
+        timestamp = float(raw_time)
+        # Scapy's decimal nanoseconds can round up into the next UTC second.
+        # Keep the closest float in the original second for both rates and exports.
+        if timestamp.is_integer() and isinstance(raw_time, Decimal) and raw_time < int(timestamp):
+            timestamp = nextafter(timestamp, -inf)
         if not isfinite(timestamp) or not 0 <= timestamp < 253402300800:
             timestamp = None
     except (TypeError, ValueError, AttributeError, OverflowError):

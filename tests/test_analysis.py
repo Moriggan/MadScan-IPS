@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from scapy.all import Ether, IP, IPv6, UDP, TCP, Raw, wrpcap
+from scapy.all import Ether, IP, IPv6, UDP, TCP, Raw, PcapWriter, wrpcap
+from scapy.utils import EDecimal
 
 import app as web
 from core import traffic
@@ -41,6 +42,35 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["rule_count"], 1)
         self.assertEqual(report["alerts"][0]["source"], "192.0.2.18")
         self.assertEqual(rows[0]["proto"], "TCP")
+
+    def test_nanosecond_pcap_keeps_adjacent_minutes_separate(self):
+        boundary = 1_800_000_060
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "boundary.pcap")
+            p = packet(0)
+            with PcapWriter(path, linktype=1, nano=True) as writer:
+                writer.write_header(p)
+                # Write the two parts explicitly to avoid rounding in the fixture.
+                writer.write_packet(p, sec=boundary - 1, usec=999_999_999)
+                writer.write_packet(p, sec=boundary, usec=0)
+            report, _, rows, _ = web.analyze_file(
+                path, {"conn_per_sec": 2, "conn_per_min": 2}, include_rows=True)
+            self.assertEqual(report["rule_count"], 0)
+            self.assertEqual([b["count"] for b in report["series"]], [1, 1])
+            self.assertEqual([r["suspicious"] for r in rows], [False, False])
+            self.assertEqual([r["clock"] for r in rows],
+                             [traffic.stamp(boundary - 1), traffic.stamp(boundary)])
+            output = Path(folder) / "export.json"
+            web.export_to_json(path, output)
+            exported = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual([int(r["time"]) for r in exported], [boundary - 1, boundary])
+
+    def test_nanosecond_burst_counts_in_the_original_second(self):
+        group = [packet(EDecimal("1800000059.999999999")), packet(1800000059.5)]
+        report, _, rows, _ = traffic.analyze(group, {"conn_per_sec": 2}, include_rows=True)
+        self.assertEqual(report["rule_count"], 1)
+        self.assertEqual(report["alerts"][0]["time"], traffic.stamp(1800000059))
+        self.assertTrue(all(r["suspicious"] for r in rows))
 
     def test_missing_time_and_size(self):
         p = packet(None)
