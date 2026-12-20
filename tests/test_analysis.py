@@ -1,4 +1,5 @@
 """Offline fixtures only. No capture device, network access or user database needed."""
+import csv
 import json
 import os
 import tempfile
@@ -156,7 +157,8 @@ class WebTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        changes = patch.multiple(web, CAP_DIR=temp.name, CONFIG_PATH=str(self.root/"cfg.json"),
+        changes = patch.multiple(web, CAP_DIR=temp.name, EXPORT_DIR=temp.name,
+                                 CONFIG_PATH=str(self.root/"cfg.json"),
                                  STATS_PATH=str(self.root/"stats.json"),
                                  memory=Memory(self.root/"memory.sqlite3"))
         changes.start()
@@ -225,6 +227,45 @@ class WebTests(unittest.TestCase):
             os.utime(self.root / name, (100, 100))
         self.assertEqual(web.list_pcap_files(), ["b.PCAP", "a.pcap"])
         self.assertEqual(web.latest_pcap_path(), str(self.root / "b.PCAP"))
+
+    def test_results_and_exports_use_the_same_file_when_names_differ_by_a_space(self):
+        selected = self.root / "Monday Office.pcap"
+        other = self.root / "Monday_Office.pcap"
+        wrpcap(str(selected), [packet(11, udp=True)])
+        wrpcap(str(other), [packet(22)])
+        os.utime(selected, (200, 200))
+        os.utime(other, (100, 100))
+
+        for query in ({}, {"file": selected.name}):
+            with self.subTest(query=query):
+                page = self.client.get("/results", query_string=query)
+                self.assertIn(selected.name, page.get_data(as_text=True))
+                with self.client.get("/export/pcap", query_string=query, buffered=True) as r:
+                    self.assertEqual(r.data, selected.read_bytes())
+                with self.client.get("/export/json", query_string=query, buffered=True) as r:
+                    self.assertEqual(r.get_json()[0]["time"], 11)
+                with self.client.get("/export/csv", query_string=query, buffered=True) as r:
+                    row = next(csv.DictReader(r.get_data(as_text=True).splitlines()))
+                    self.assertEqual(float(row["time"]), 11)
+
+    def test_unicode_capture_can_be_selected_without_changing_default(self):
+        chosen = self.root / "თბილისი 01.pcap"
+        wrpcap(str(chosen), [packet(33)])
+        wrpcap(str(self.root / "new.pcap"), [packet(44)])
+        os.utime(chosen, (100, 100))
+        query = {"file": chosen.name}
+        self.assertIn(chosen.name, self.client.get("/results", query_string=query).get_data(as_text=True))
+        with self.client.get("/export/pcap", query_string=query, buffered=True) as r:
+            self.assertEqual(r.data, chosen.read_bytes())
+        self.assertIn(b"new.pcap", self.client.get("/results").data)
+
+    def test_missing_capture_never_falls_back_to_similarly_named_file(self):
+        wrpcap(str(self.root / "Monday_Office.pcap"), [packet(22)])
+        query = {"file": "Monday Office.pcap"}
+        self.assertEqual(self.client.get("/results", query_string=query).status_code, 302)
+        for kind in ("pcap", "json", "csv"):
+            with self.client.get(f"/export/{kind}", query_string=query, buffered=True) as r:
+                self.assertEqual(r.status_code, 404)
 
     def test_latest_file_uses_its_own_saved_thresholds(self):
         for name, limit in (("first.pcap", 2), ("second.pcap", 10)):

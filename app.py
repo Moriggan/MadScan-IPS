@@ -15,7 +15,6 @@ from core.baseline import Memory, hourly_worker, WARMUP
 from core.traffic import packet_to_row
 from io import BytesIO
 from functools import wraps
-from werkzeug.utils import secure_filename
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
@@ -205,7 +204,7 @@ def list_pcap_files():
                 if not entry.name.lower().endswith(".pcap"):
                     continue
                 try:
-                    if entry.is_file():
+                    if entry.is_file(follow_symlinks=False):
                         entries.append((entry.stat().st_mtime_ns, entry.name))
                 except OSError:
                     continue  # A missing or unreadable file should not hide the others.
@@ -221,6 +220,17 @@ def capture_metadata(history, name):
 def latest_pcap_path():
     files = list_pcap_files()
     return os.path.join(CAP_DIR, files[0]) if files else None
+
+
+def selected_pcap_path(name):
+    if not name:
+        return latest_pcap_path()
+    # Match the actual directory entry. Rewriting spaces or Unicode can select another file.
+    for filename in list_pcap_files():
+        if filename == name:
+            return os.path.join(CAP_DIR, filename)
+    return None
+
 
 def analyze_file(path, limits, **options):
     if not SCAPY_OK:
@@ -516,17 +526,13 @@ def scan():
 def results():
     file = request.args.get("file")
     proto_filter = (request.args.get("proto") or "").upper().strip()
-    if file:
-        path = os.path.join(CAP_DIR, secure_filename(file))
-        if not os.path.exists(path):
+    target = selected_pcap_path(file)
+    if not target:
+        if file:
             flash("File not found", "danger")
             return redirect(url_for("index"))
-        target = path
-    else:
-        target = latest_pcap_path()
-        if not target:
-            flash("No capture yet", "danger")
-            return redirect(url_for("scan"))
+        flash("No capture yet", "danger")
+        return redirect(url_for("scan"))
 
     name = os.path.basename(target)
     history = load_stats().get("history", [])
@@ -549,58 +555,41 @@ def results():
                            event=memory.for_capture(name), saved_limits=bool(saved.get("limits")))
 
 
+def export_source():
+    path = selected_pcap_path(request.args.get("file"))
+    if not path:
+        abort(404)
+    return path
+
+
 @app.route("/export/csv")
 @login_required
 def export_csv():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     out = os.path.join(EXPORT_DIR, os.path.splitext(os.path.basename(p))[0] + ".csv")
     try:
         export_to_csv(p, out)
         return send_file(out, as_attachment=True, download_name=os.path.basename(out))
     except Exception as e:
         flash(f"Export failed: {e}", "danger")
-        return redirect(url_for("results", file=file))
+        return redirect(url_for("results", file=os.path.basename(p)))
 
 @app.route("/export/json")
 @login_required
 def export_json():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     out = os.path.join(EXPORT_DIR, os.path.splitext(os.path.basename(p))[0] + ".json")
     try:
         export_to_json(p, out)
         return send_file(out, as_attachment=True, download_name=os.path.basename(out))
     except Exception as e:
         flash(f"Export failed: {e}", "danger")
-        return redirect(url_for("results", file=file))
+        return redirect(url_for("results", file=os.path.basename(p)))
 
 @app.route("/export/pcap")
 @login_required
 def export_pcap():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     return send_file(p, as_attachment=True, download_name=os.path.basename(p))
 
 # ---------- Admin ----------
