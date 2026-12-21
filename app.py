@@ -239,9 +239,17 @@ def analyze_file(path, limits, **options):
         return traffic.analyze(packets, limits, **options)
 
 
+def capture_revision(path):
+    info = os.stat(path)
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "file_id": info.st_ino}
+
+
 def save_report(name, timestamp, iface, duration, limits):
+    path = os.path.join(CAP_DIR, name)
+    # A change during analysis should invalidate the summary on the next view.
+    revision = capture_revision(path)
     # Use the saved timestamps for both views, including their PCAP precision.
-    report, sources, _, _ = analyze_file(os.path.join(CAP_DIR, name), limits)
+    report, sources, _, _ = analyze_file(path, limits)
     stats = load_stats()
     stats["total_packets"] = stats.get("total_packets", 0) + report["packets"]
     stats["scan_runs"] = stats.get("scan_runs", 0) + 1
@@ -252,7 +260,7 @@ def save_report(name, timestamp, iface, duration, limits):
     entry = dict(time=timestamp, duration=duration, iface=iface, packets=report["packets"],
                  file=name, limits=report["limits"], rule_count=report["rule_count"])
     stats["history"] = [entry, *stats.get("history", [])[:199]]
-    stats["latest_report"] = dict(file=name, summary=report)
+    stats["latest_report"] = dict(file=name, revision=revision, summary=report)
     save_stats(stats)
     try:
         memory.capture(name, iface, duration, report)
@@ -363,15 +371,15 @@ def index():
     event = None
     if latest:
         name = latest["file"]
+        path = os.path.join(CAP_DIR, name)
         cached = stats.get("latest_report", {})
-        if cached.get("file") == name:
-            report = cached["summary"]
-        else:
-            try:
-                report, _, _, _ = analyze_file(os.path.join(CAP_DIR, name),
-                                               latest.get("limits") or get_thresholds())
-            except Exception as exc:
-                flash(f"Could not read the latest capture: {exc}", "danger")
+        try:
+            if cached.get("file") == name and cached.get("revision") == capture_revision(path):
+                report = cached["summary"]
+            else:
+                report, _, _, _ = analyze_file(path, latest.get("limits") or get_thresholds())
+        except Exception as exc:
+            flash(f"Could not read the latest capture: {exc}", "danger")
         event = memory.for_capture(name)
     return render_template("index.html", stats=stats, history=history[:10], latest=latest,
                            report=report, event=event, learning=memory.status())

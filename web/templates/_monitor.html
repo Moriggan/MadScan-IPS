@@ -17,7 +17,7 @@
 {% macro decision(event) %}
   {% if event %}
     <div class="verdict">
-      <strong class="{{ 'amber' if not event.accepted else 'aqua' }}">{{ event.verdict }}</strong>
+      <strong class="{{ 'amber' if not event.accepted else 'aqua' }}">At scan time · {{ event.verdict }}</strong>
       <span>{{ event.reason }}</span>
       {% if event.label %}<b>Reviewed as {{ event.label }}</b>{% endif %}
       <a href="{{ url_for('learning', sample=event.id, _anchor='sample-' ~ event.id) }}">Memory #{{ event.id }} →</a>

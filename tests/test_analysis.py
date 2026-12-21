@@ -280,6 +280,71 @@ class WebTests(unittest.TestCase):
         self.assertIn("file=first.pcap&amp;proto=TCP", overview)
         self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
 
+    def test_overview_cache_detects_appended_packets_with_same_mtime(self):
+        web.memory.enable(True)
+        path = self.root / "extended.pcap"
+        wrpcap(str(path), [packet(1)])
+        os.utime(path, (100, 100))
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        web.set_thresholds({"conn_per_sec": 999})
+        original = web.load_stats()
+        observation = dict(web.memory.for_capture(path.name))
+        wrpcap(str(path), [packet(1.125, udp=True)], append=True)
+        os.utime(path, (100, 100))
+
+        results = self.client.get("/results").get_data(as_text=True)
+        self.assertIn("Rule alerts · 1", results)
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
+        self.assertIn("<span>Packets</span><b>2</b>", overview)
+        self.assertIn("proto=UDP", overview)
+        for page in (overview, results):
+            self.assertIn("At scan time · " + observation["verdict"], page)
+        self.assertEqual(web.load_stats(), original)
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertEqual(dict(web.memory.for_capture(path.name)), observation)
+
+    def test_overview_cache_reused_until_same_size_rewrite(self):
+        path = self.root / "rewritten.pcap"
+        wrpcap(str(path), [packet(1), packet(1.5)])
+        os.utime(path, (100, 100))
+        size = path.stat().st_size
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        with patch.object(web, "analyze_file") as read:
+            self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+            read.assert_not_called()
+
+        wrpcap(str(path), [packet(1), packet(2)])
+        os.utime(path, (200, 200))
+        self.assertEqual(path.stat().st_size, size)
+        self.assertIn("Rule alerts · 0", self.client.get("/results").get_data(as_text=True))
+        self.assertIn(b"<span>Rule alerts</span><b>0</b>", self.client.get("/").data)
+
+    def test_overview_cache_detects_replacement_with_same_size_and_mtime(self):
+        path = self.root / "original.pcap"
+        other = self.root / "replacement.tmp"
+        wrpcap(str(path), [packet(1), packet(2)])
+        wrpcap(str(other), [packet(1), packet(1.5)])
+        for item in (path, other):
+            os.utime(item, (100, 100))
+        if path.stat().st_ino == other.stat().st_ino:
+            self.skipTest("Filesystem does not expose distinct file IDs")
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        os.replace(other, path)
+        self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+
+    def test_unverified_legacy_cache_is_recomputed_with_saved_limits(self):
+        path = self.root / "legacy.pcap"
+        wrpcap(str(path), [packet(1), packet(1.5)])
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        stats = web.load_stats()
+        summary = stats["latest_report"]["summary"]
+        summary["rule_count"] = 0
+        stats["latest_report"] = {"file": path.name, "summary": summary}
+        web.save_stats(stats)
+        self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+        self.assertEqual(web.load_stats(), stats)
+
     def test_legacy_capture_and_empty_capture(self):
         wrpcap(str(self.root/"legacy.pcap"), [packet(5)])
         self.assertIn(b"legacy.pcap",self.client.get("/").data)
