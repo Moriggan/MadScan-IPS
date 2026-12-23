@@ -520,8 +520,8 @@ def results():
     saved = next((h for h in history if h.get("file") == name), {})
     limits = saved.get("limits") or get_thresholds()
     page = max(1, request.args.get("page", 1, type=int))
-    if proto_filter == "OTHER":
-        proto_filter = "Other"
+    # Match the mixed-case labels used by analysis and the protocol selector.
+    proto_filter = {"IPV6": "IPv6", "OTHER": "Other"}.get(proto_filter, proto_filter)
     try:
         report, _, rows, total = analyze_file(target, limits, protocol=proto_filter,
                                               page=page, include_rows=True)

@@ -21,6 +21,13 @@ def packet(t, udp=False, src="192.0.2.18"):
     return pkt
 
 
+def ipv6_packet(t):
+    frame = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+    pkt = frame / IPv6(src="2001:db8::1", dst="2001:db8::2", nh=59)
+    pkt.time = t
+    return pkt
+
+
 class AnalysisTests(unittest.TestCase):
     def test_same_total_different_minute_distributions(self):
         for counts, expected in (([49,43,54,60,52,47,146,46,58,45], 1),
@@ -186,6 +193,30 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.post("/learning/1/review", data={"label":"bad"}).status_code,400)
         web.export_to_json(str(self.root/name), str(self.root/"test.json"))
         self.assertEqual(json.loads((self.root/"test.json").read_text())[1]["time"], 0.125)
+
+    def test_ipv6_protocol_link_matches_the_overview(self):
+        name = "mixed.pcap"
+        wrpcap(str(self.root / name), [packet(1), ipv6_packet(1)])
+        web.save_report(name, "20261223-050000", "lan", 30, {"conn_per_sec": 1})
+
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("file=mixed.pcap&amp;proto=IPv6", overview)
+        results = self.client.get("/results?file=mixed.pcap&proto=IPv6").get_data(as_text=True)
+        self.assertIn("Packets · 1 matching", results)
+        self.assertIn("<option selected>IPv6</option>", results)
+        self.assertIn("<td>2001:db8::2</td>", results)
+        self.assertNotIn("<td>192.0.2.19</td>", results)
+        self.assertIn("Rule alerts · 2", results)
+
+    def test_ipv6_protocol_filter_keeps_its_name_across_pages(self):
+        wrpcap(str(self.root / "pages.pcap"), [packet(1), ipv6_packet(1), ipv6_packet(2)])
+        with patch.object(traffic, "PAGE_SIZE", 1):
+            first = self.client.get("/results?file=pages.pcap&proto=ipv6").get_data(as_text=True)
+            self.assertIn("file=pages.pcap&amp;proto=IPv6&amp;page=2", first)
+            second = self.client.get("/results?file=pages.pcap&proto=IPv6&page=2")
+            self.assertIn(b"Page 2", second.data)
+            self.assertIn(b"<td>3</td>", second.data)
+            self.assertIn(b"<option selected>IPv6</option>", second.data)
 
     def test_old_config_empty_dashboard_and_permissions(self):
         web.save_config({"max_connections": 200})
