@@ -1,5 +1,7 @@
 """Offline fixtures only. No capture device, network access or user database needed."""
+import csv
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -155,7 +157,8 @@ class WebTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        changes = patch.multiple(web, CAP_DIR=temp.name, CONFIG_PATH=str(self.root/"cfg.json"),
+        changes = patch.multiple(web, CAP_DIR=temp.name, EXPORT_DIR=temp.name,
+                                 CONFIG_PATH=str(self.root/"cfg.json"),
                                  STATS_PATH=str(self.root/"stats.json"),
                                  memory=Memory(self.root/"memory.sqlite3"))
         changes.start()
@@ -197,6 +200,150 @@ class WebTests(unittest.TestCase):
         self.client.post("/learning/settings",data={"action":"enable"})
         self.assertFalse(web.memory.status()["enabled"])
         self.assertNotIn(b"Enable learning",self.client.get("/learning").data)
+
+    def test_newer_tray_capture_supersedes_cached_web_scan_on_overview(self):
+        web_scan = self.root / "web.pcap"
+        tray = self.root / "20261217_080000_agent.pcap"
+        wrpcap(str(web_scan), [packet(0), packet(1)])
+        web.save_report(web_scan.name, "20261217-070000", "lan", 30, {})
+        wrpcap(str(tray), [packet(10, udp=True)])
+        os.utime(web_scan, (100, 100))
+        os.utime(tray, (200, 200))
+        web.memory.enable(True)
+
+        self.assertIn(tray.name, self.client.get("/results").get_data(as_text=True))
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn(f'href="/results?file={tray.name}"', overview)
+        self.assertIn("proto=UDP", overview)
+        self.assertNotIn("proto=TCP", overview)
+        self.assertIn('href="/results?file=web.pcap"', overview)
+        self.assertEqual(web.load_stats()["scan_runs"], 1)
+        self.assertEqual(web.memory.status()["total"], 0)
+
+    def test_capture_order_ignores_directories_and_breaks_timestamp_ties(self):
+        (self.root / "folder.pcap").mkdir()
+        for name in ("a.pcap", "b.PCAP"):
+            wrpcap(str(self.root / name), [packet(1)])
+            os.utime(self.root / name, (100, 100))
+        self.assertEqual(web.list_pcap_files(), ["b.PCAP", "a.pcap"])
+        self.assertEqual(web.latest_pcap_path(), str(self.root / "b.PCAP"))
+
+    def test_results_and_exports_use_the_same_file_when_names_differ_by_a_space(self):
+        selected = self.root / "Monday Office.pcap"
+        other = self.root / "Monday_Office.pcap"
+        wrpcap(str(selected), [packet(11, udp=True)])
+        wrpcap(str(other), [packet(22)])
+        os.utime(selected, (200, 200))
+        os.utime(other, (100, 100))
+
+        for query in ({}, {"file": selected.name}):
+            with self.subTest(query=query):
+                page = self.client.get("/results", query_string=query)
+                self.assertIn(selected.name, page.get_data(as_text=True))
+                with self.client.get("/export/pcap", query_string=query, buffered=True) as r:
+                    self.assertEqual(r.data, selected.read_bytes())
+                with self.client.get("/export/json", query_string=query, buffered=True) as r:
+                    self.assertEqual(r.get_json()[0]["time"], 11)
+                with self.client.get("/export/csv", query_string=query, buffered=True) as r:
+                    row = next(csv.DictReader(r.get_data(as_text=True).splitlines()))
+                    self.assertEqual(float(row["time"]), 11)
+
+    def test_unicode_capture_can_be_selected_without_changing_default(self):
+        chosen = self.root / "თბილისი 01.pcap"
+        wrpcap(str(chosen), [packet(33)])
+        wrpcap(str(self.root / "new.pcap"), [packet(44)])
+        os.utime(chosen, (100, 100))
+        query = {"file": chosen.name}
+        self.assertIn(chosen.name, self.client.get("/results", query_string=query).get_data(as_text=True))
+        with self.client.get("/export/pcap", query_string=query, buffered=True) as r:
+            self.assertEqual(r.data, chosen.read_bytes())
+        self.assertIn(b"new.pcap", self.client.get("/results").data)
+
+    def test_missing_capture_never_falls_back_to_similarly_named_file(self):
+        wrpcap(str(self.root / "Monday_Office.pcap"), [packet(22)])
+        query = {"file": "Monday Office.pcap"}
+        self.assertEqual(self.client.get("/results", query_string=query).status_code, 302)
+        for kind in ("pcap", "json", "csv"):
+            with self.client.get(f"/export/{kind}", query_string=query, buffered=True) as r:
+                self.assertEqual(r.status_code, 404)
+
+    def test_latest_file_uses_its_own_saved_thresholds(self):
+        for name, limit in (("first.pcap", 2), ("second.pcap", 10)):
+            wrpcap(str(self.root / name), [packet(0), packet(0.5)])
+            web.save_report(name, "20261217-070000", "lan", 30, {"conn_per_sec": limit})
+        os.utime(self.root / "first.pcap", (200, 200))
+        os.utime(self.root / "second.pcap", (100, 100))
+
+        results = self.client.get("/results").get_data(as_text=True)
+        self.assertIn("Rule alerts · 1", results)
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("file=first.pcap&amp;proto=TCP", overview)
+        self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
+
+    def test_overview_cache_detects_appended_packets_with_same_mtime(self):
+        web.memory.enable(True)
+        path = self.root / "extended.pcap"
+        wrpcap(str(path), [packet(1)])
+        os.utime(path, (100, 100))
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        web.set_thresholds({"conn_per_sec": 999})
+        original = web.load_stats()
+        observation = dict(web.memory.for_capture(path.name))
+        wrpcap(str(path), [packet(1.125, udp=True)], append=True)
+        os.utime(path, (100, 100))
+
+        results = self.client.get("/results").get_data(as_text=True)
+        self.assertIn("Rule alerts · 1", results)
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
+        self.assertIn("<span>Packets</span><b>2</b>", overview)
+        self.assertIn("proto=UDP", overview)
+        for page in (overview, results):
+            self.assertIn("At scan time · " + observation["verdict"], page)
+        self.assertEqual(web.load_stats(), original)
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertEqual(dict(web.memory.for_capture(path.name)), observation)
+
+    def test_overview_cache_reused_until_same_size_rewrite(self):
+        path = self.root / "rewritten.pcap"
+        wrpcap(str(path), [packet(1), packet(1.5)])
+        os.utime(path, (100, 100))
+        size = path.stat().st_size
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        with patch.object(web, "analyze_file") as read:
+            self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+            read.assert_not_called()
+
+        wrpcap(str(path), [packet(1), packet(2)])
+        os.utime(path, (200, 200))
+        self.assertEqual(path.stat().st_size, size)
+        self.assertIn("Rule alerts · 0", self.client.get("/results").get_data(as_text=True))
+        self.assertIn(b"<span>Rule alerts</span><b>0</b>", self.client.get("/").data)
+
+    def test_overview_cache_detects_replacement_with_same_size_and_mtime(self):
+        path = self.root / "original.pcap"
+        other = self.root / "replacement.tmp"
+        wrpcap(str(path), [packet(1), packet(2)])
+        wrpcap(str(other), [packet(1), packet(1.5)])
+        for item in (path, other):
+            os.utime(item, (100, 100))
+        if path.stat().st_ino == other.stat().st_ino:
+            self.skipTest("Filesystem does not expose distinct file IDs")
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        os.replace(other, path)
+        self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+
+    def test_unverified_legacy_cache_is_recomputed_with_saved_limits(self):
+        path = self.root / "legacy.pcap"
+        wrpcap(str(path), [packet(1), packet(1.5)])
+        web.save_report(path.name, "20261221-070000", "lan", 30, {"conn_per_sec": 2})
+        stats = web.load_stats()
+        summary = stats["latest_report"]["summary"]
+        summary["rule_count"] = 0
+        stats["latest_report"] = {"file": path.name, "summary": summary}
+        web.save_stats(stats)
+        self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+        self.assertEqual(web.load_stats(), stats)
 
     def test_legacy_capture_and_empty_capture(self):
         wrpcap(str(self.root/"legacy.pcap"), [packet(5)])

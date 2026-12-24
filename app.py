@@ -15,7 +15,6 @@ from core.baseline import Memory, hourly_worker, WARMUP
 from core.traffic import packet_to_row
 from io import BytesIO
 from functools import wraps
-from werkzeug.utils import secure_filename
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
@@ -198,16 +197,40 @@ def save_stats(s):
 
 # ---------- PCAP helpers ----------
 def list_pcap_files():
+    entries = []
     try:
-        files = [f for f in os.listdir(CAP_DIR) if f.lower().endswith(".pcap")]
-    except Exception:
-        files = []
-    files.sort(key=lambda x: os.path.getmtime(os.path.join(CAP_DIR, x)), reverse=True)
-    return files
+        with os.scandir(CAP_DIR) as directory:
+            for entry in directory:
+                if not entry.name.lower().endswith(".pcap"):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        entries.append((entry.stat().st_mtime_ns, entry.name))
+                except OSError:
+                    continue  # A missing or unreadable file should not hide the others.
+    except OSError:
+        return []
+    # Use the filename as a stable tie-breaker across independent page loads.
+    return [name for _, name in sorted(entries, reverse=True)]
+
+
+def capture_metadata(history, name):
+    return next((h for h in history if h.get("file") == name), {"file": name})
 
 def latest_pcap_path():
     files = list_pcap_files()
     return os.path.join(CAP_DIR, files[0]) if files else None
+
+
+def selected_pcap_path(name):
+    if not name:
+        return latest_pcap_path()
+    # Match the actual directory entry. Rewriting spaces or Unicode can select another file.
+    for filename in list_pcap_files():
+        if filename == name:
+            return os.path.join(CAP_DIR, filename)
+    return None
+
 
 def analyze_file(path, limits, **options):
     if not SCAPY_OK:
@@ -216,9 +239,17 @@ def analyze_file(path, limits, **options):
         return traffic.analyze(packets, limits, **options)
 
 
+def capture_revision(path):
+    info = os.stat(path)
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "file_id": info.st_ino}
+
+
 def save_report(name, timestamp, iface, duration, limits):
+    path = os.path.join(CAP_DIR, name)
+    # A change during analysis should invalidate the summary on the next view.
+    revision = capture_revision(path)
     # Use the saved timestamps for both views, including their PCAP precision.
-    report, sources, _, _ = analyze_file(os.path.join(CAP_DIR, name), limits)
+    report, sources, _, _ = analyze_file(path, limits)
     stats = load_stats()
     stats["total_packets"] = stats.get("total_packets", 0) + report["packets"]
     stats["scan_runs"] = stats.get("scan_runs", 0) + 1
@@ -229,7 +260,7 @@ def save_report(name, timestamp, iface, duration, limits):
     entry = dict(time=timestamp, duration=duration, iface=iface, packets=report["packets"],
                  file=name, limits=report["limits"], rule_count=report["rule_count"])
     stats["history"] = [entry, *stats.get("history", [])[:199]]
-    stats["latest_report"] = dict(file=name, summary=report)
+    stats["latest_report"] = dict(file=name, revision=revision, summary=report)
     save_stats(stats)
     try:
         memory.capture(name, iface, duration, report)
@@ -335,20 +366,20 @@ def index():
     files = list_pcap_files()
     available = set(files)
     history = [h for h in stats.get("history", []) if h.get("file") in available]
-    latest = history[0] if history else (dict(file=files[0]) if files else None)
+    latest = capture_metadata(history, files[0]) if files else None
     report = None
     event = None
     if latest:
         name = latest["file"]
+        path = os.path.join(CAP_DIR, name)
         cached = stats.get("latest_report", {})
-        if cached.get("file") == name:
-            report = cached["summary"]
-        else:
-            try:
-                report, _, _, _ = analyze_file(os.path.join(CAP_DIR, name),
-                                               latest.get("limits") or get_thresholds())
-            except Exception as exc:
-                flash(f"Could not read the latest capture: {exc}", "danger")
+        try:
+            if cached.get("file") == name and cached.get("revision") == capture_revision(path):
+                report = cached["summary"]
+            else:
+                report, _, _, _ = analyze_file(path, latest.get("limits") or get_thresholds())
+        except Exception as exc:
+            flash(f"Could not read the latest capture: {exc}", "danger")
         event = memory.for_capture(name)
     return render_template("index.html", stats=stats, history=history[:10], latest=latest,
                            report=report, event=event, learning=memory.status())
@@ -503,21 +534,17 @@ def scan():
 def results():
     file = request.args.get("file")
     proto_filter = (request.args.get("proto") or "").upper().strip()
-    if file:
-        path = os.path.join(CAP_DIR, secure_filename(file))
-        if not os.path.exists(path):
+    target = selected_pcap_path(file)
+    if not target:
+        if file:
             flash("File not found", "danger")
             return redirect(url_for("index"))
-        target = path
-    else:
-        target = latest_pcap_path()
-        if not target:
-            flash("No capture yet", "danger")
-            return redirect(url_for("scan"))
+        flash("No capture yet", "danger")
+        return redirect(url_for("scan"))
 
     name = os.path.basename(target)
     history = load_stats().get("history", [])
-    saved = next((h for h in history if h.get("file") == name), {})
+    saved = capture_metadata(history, name)
     limits = saved.get("limits") or get_thresholds()
     page = max(1, request.args.get("page", 1, type=int))
     if proto_filter == "OTHER":
@@ -536,58 +563,41 @@ def results():
                            event=memory.for_capture(name), saved_limits=bool(saved.get("limits")))
 
 
+def export_source():
+    path = selected_pcap_path(request.args.get("file"))
+    if not path:
+        abort(404)
+    return path
+
+
 @app.route("/export/csv")
 @login_required
 def export_csv():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     out = os.path.join(EXPORT_DIR, os.path.splitext(os.path.basename(p))[0] + ".csv")
     try:
         export_to_csv(p, out)
         return send_file(out, as_attachment=True, download_name=os.path.basename(out))
     except Exception as e:
         flash(f"Export failed: {e}", "danger")
-        return redirect(url_for("results", file=file))
+        return redirect(url_for("results", file=os.path.basename(p)))
 
 @app.route("/export/json")
 @login_required
 def export_json():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     out = os.path.join(EXPORT_DIR, os.path.splitext(os.path.basename(p))[0] + ".json")
     try:
         export_to_json(p, out)
         return send_file(out, as_attachment=True, download_name=os.path.basename(out))
     except Exception as e:
         flash(f"Export failed: {e}", "danger")
-        return redirect(url_for("results", file=file))
+        return redirect(url_for("results", file=os.path.basename(p)))
 
 @app.route("/export/pcap")
 @login_required
 def export_pcap():
-    file = request.args.get("file")
-    if not file:
-        latest = latest_pcap_path()
-        if not latest:
-            abort(404)
-        file = os.path.basename(latest)
-    p = os.path.join(CAP_DIR, secure_filename(file))
-    if not os.path.exists(p):
-        abort(404)
+    p = export_source()
     return send_file(p, as_attachment=True, download_name=os.path.basename(p))
 
 # ---------- Admin ----------
