@@ -362,11 +362,13 @@ def learning():
     sample = request.args.get("sample", type=int)
     if sample and not pending:
         page = memory.page_for(sample)
-    events, more = memory.events(pending, page)
+    state, events, current_page, more = memory.observation_page(pending, page)
+    if current_page != page:
+        return redirect(url_for("learning", view="pending" if pending else "all", page=current_page))
     available = set(list_pcap_files())
     for event in events:
         event["available"] = event["reference"] in available
-    return render_template("learning.html", state=memory.status(), events=events,
+    return render_template("learning.html", state=state, events=events,
                            pending=pending, page=page, more=more, warmup=WARMUP)
 
 
@@ -390,7 +392,8 @@ def review(event_id):
         abort(404)
     flash("Review saved. Future comparisons will use this feedback.", "success")
     if request.form.get("view") == "pending":
-        return redirect(url_for("learning", view="pending"))
+        page = max(1, request.form.get("page", 1, type=int))
+        return redirect(url_for("learning", view="pending", page=page))
     return redirect(url_for("learning", sample=event_id, _anchor=f"sample-{event_id}"))
 
 

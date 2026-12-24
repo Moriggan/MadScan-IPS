@@ -205,6 +205,54 @@ class WebTests(unittest.TestCase):
         wrpcap(str(self.root/"empty.pcap"), [], linktype=1)
         self.assertIn(b"No matching packets", self.client.get("/results?file=empty.pcap").data)
 
+    def add_pending_observations(self, count):
+        web.memory.enable(True)
+        report = dict(packets=30, bytes=15000, untimed=0, rule_count=1)
+        for i in range(count):
+            web.memory.capture(f"sample-{i}.pcap", "lan", 30, report)
+
+    def test_learning_page_stays_on_pending_reviews_until_page_is_empty(self):
+        self.add_pending_observations(22)
+        body = self.client.get("/learning?view=pending&page=2").data
+        self.assertIn(b'name="page" value="2"', body)
+        form = {"view": "pending", "page": "2", "label": "normal"}
+        page = self.client.post("/learning/2/review", data=form, follow_redirects=True)
+        self.assertIn(b"Page 2", page.data)
+        self.assertIn(b'id="sample-1"', page.data)
+        self.assertNotIn(b'id="sample-2"', page.data)
+        page = self.client.post("/learning/1/review", data=form, follow_redirects=True)
+        self.assertEqual(page.request.args["page"], "1")
+        self.assertEqual(page.request.args["view"], "pending")
+        self.assertIn(b'id="sample-22"', page.data)
+        self.assertNotIn(b"No observations awaiting review", page.data)
+        self.assertEqual(web.memory.status()["pending"], 20)
+
+    def test_learning_page_recovers_stale_links_for_each_view(self):
+        self.add_pending_observations(21)
+        web.memory.review(1, "suspicious")
+        pending = self.client.get("/learning?view=pending&page=2", follow_redirects=True)
+        self.assertIn(b'id="sample-21"', pending.data)
+        self.assertNotIn(b'id="sample-1"', pending.data)
+        self.assertNotIn(b"No observations awaiting review", pending.data)
+        history = self.client.get("/learning?page=3", follow_redirects=True)
+        self.assertIn(b"Page 2", history.data)
+        self.assertIn(b'id="sample-1"', history.data)
+        self.assertIn(b"Reviewed as suspicious", history.data)
+        undo = self.client.post("/learning/1/review", data={"label": "undo"}, follow_redirects=True)
+        self.assertIn(b"Page 2", undo.data)
+        self.assertIn(b'id="sample-1"', undo.data)
+        self.assertNotIn(b"Reviewed as suspicious", undo.data)
+        self.assertEqual(web.memory.status()["pending"], 21)
+
+    def test_learning_page_reports_empty_only_when_queue_is_clear(self):
+        self.add_pending_observations(1)
+        form = {"view": "pending", "label": "suspicious"}
+        result = self.client.post("/learning/1/review", data=form, follow_redirects=True)
+        self.assertIn(b"No observations awaiting review", result.data)
+        self.assertNotIn(b'id="sample-1"', result.data)
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertEqual(web.memory.status()["pending"], 0)
+
     def test_completed_and_cancelled_jobs(self):
         # Exercise the actual completion path using an in-memory fixture.
         class FakeSource:

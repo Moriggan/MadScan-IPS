@@ -44,6 +44,7 @@
         {% if admin %}
         <form class="actions" method="post" action="{{ url_for('review', event_id=event.id) }}">
           <input type="hidden" name="view" value="{{ view }}">
+          {% if pending %}<input type="hidden" name="page" value="{{ page }}">{% endif %}
           {% if event.label %}<b>Reviewed as {{ event.label }}</b>
             <button class="btn" name="label" value="undo">Undo</button>
           {% else %}
