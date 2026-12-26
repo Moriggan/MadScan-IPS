@@ -16,23 +16,28 @@ def classify(sample, history, rule_hits):
     """Compare only with earlier samples from the same stream, newest first."""
     accepted = []
     candidate = None
+    reviewed = None
     for event in history:
         label = event["label"]
         past = json.loads(event["features"])
         if label == "normal" or (label is None and event["accepted"]):
             if len(accepted) < WINDOW:
                 accepted.append(past)
-        # Reviewed examples take priority. Never promote repeated guesses to labels.
         similar = all(abs(x - y) <= max(0.10 * y, floor / 4)
                       for x, y, (_, floor) in zip(sample, past, FEATURES))
         if similar and label:
-            reason = f"Similar to example #{event['id']} marked {label}."
-            if label == "suspicious":
-                return "Reviewed match", reason, False
-            if not rule_hits:
-                return "Expected match", reason, True
-        if similar and not candidate and event["verdict"] in ("Rule alert", "Unusual"):
+            # Keep observation order for baseline sampling and ties between legacy labels.
+            if reviewed is None or event["review_order"] > reviewed["review_order"]:
+                reviewed = event
+        elif similar and not candidate and event["verdict"] in ("Rule alert", "Unusual"):
             candidate = event["id"]
+    if reviewed is not None:
+        label = reviewed["label"]
+        reason = f"Similar to example #{reviewed['id']} marked {label}."
+        if label == "suspicious":
+            return "Reviewed match", reason, False
+        if not rule_hits:
+            return "Expected match", reason, True
     if rule_hits:
         return "Rule alert", f"{rule_hits} capture rule hits. Held for review.", False
     if candidate:
@@ -70,7 +75,11 @@ class Memory:
                 conn.execute("""CREATE TABLE IF NOT EXISTS observations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT, interface TEXT,
                     reference TEXT UNIQUE, created REAL, features TEXT,
-                    verdict TEXT, reason TEXT, accepted INTEGER, label TEXT)""")
+                    verdict TEXT, reason TEXT, accepted INTEGER, label TEXT,
+                    review_order INTEGER NOT NULL DEFAULT 0)""")
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(observations)")}
+                if "review_order" not in columns:
+                    conn.execute("ALTER TABLE observations ADD COLUMN review_order INTEGER NOT NULL DEFAULT 0")
                 conn.execute("""CREATE INDEX IF NOT EXISTS by_stream
                     ON observations(stream, interface, id)""")
                 yield conn
@@ -86,8 +95,12 @@ class Memory:
         if label not in ("normal", "suspicious", None):
             raise ValueError("Invalid review")
         with self.db() as db:
-            return db.execute("UPDATE observations SET label=? WHERE id=?",
-                              (label, event_id)).rowcount
+            # BEGIN IMMEDIATE serializes reviews even if two arrive in the same clock tick.
+            order = 0
+            if label is not None:
+                order = db.execute("SELECT COALESCE(MAX(review_order), 0) + 1 FROM observations").fetchone()[0]
+            return db.execute("UPDATE observations SET label=?, review_order=? WHERE id=?",
+                              (label, order, event_id)).rowcount
 
     def status(self):
         with self.db() as db:

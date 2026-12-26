@@ -131,6 +131,57 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.record("other",3000,iface="lan")["verdict"], "Learning")
         self.assertEqual(self.record("typical")["verdict"], "Typical")
 
+    def test_newest_review_wins_even_when_reviewing_older_observations(self):
+        first = self.record("first")
+        second = self.record("second")
+        self.memory.review(second["id"], "normal")
+        self.memory.review(first["id"], "suspicious")
+
+        self.memory = Memory(self.db)
+        matched = self.record("after restart")
+        self.assertEqual(matched["verdict"], "Reviewed match")
+        self.assertFalse(matched["accepted"])
+        self.assertIn(f"#{first['id']} marked suspicious", matched["reason"])
+
+        self.memory.review(first["id"], None)
+        self.assertEqual(self.record("after undo")["verdict"], "Expected match")
+        self.assertIsNone(self.memory.for_capture("first")["label"])
+
+    def test_later_normal_review_cannot_suppress_rule_alerts(self):
+        first = self.record("first")
+        second = self.record("second")
+        self.memory.review(second["id"], "suspicious")
+        self.memory.review(first["id"], "normal")
+        self.assertEqual(self.record("expected")["verdict"], "Expected match")
+        alert = self.record("rule", hits=1)
+        self.assertEqual(alert["verdict"], "Rule alert")
+        self.assertFalse(alert["accepted"])
+
+    def test_legacy_labels_survive_and_new_feedback_takes_precedence(self):
+        import sqlite3
+
+        self.db = self.db.with_name("legacy.sqlite3")
+        db = sqlite3.connect(self.db)
+        try:
+            db.executescript("""
+                CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT, interface TEXT,
+                    reference TEXT UNIQUE, created REAL, features TEXT,
+                    verdict TEXT, reason TEXT, accepted INTEGER, label TEXT);
+                INSERT INTO observations VALUES
+                    (1, 'Capture', 'wifi', 'first', 1, '[1, 0.488, 500]', 'Learning', '', 1, 'suspicious'),
+                    (2, 'Capture', 'wifi', 'second', 2, '[1, 0.488, 500]', 'Learning', '', 1, 'normal');
+            """)
+        finally:
+            db.close()
+        self.memory = Memory(self.db)
+        self.memory.enable(True)
+        self.assertEqual(self.record("before review")["verdict"], "Expected match")
+        self.assertEqual(self.memory.for_capture("first")["label"], "suspicious")
+        self.memory.review(1, None)
+        self.memory.review(1, "suspicious")
+        self.assertEqual(self.record("after review")["verdict"], "Reviewed match")
+
     def test_pause_empty_and_flagged(self):
         self.assertIsNone(self.record("empty",0))
         self.assertFalse(self.record("flagged",30,1)["accepted"])

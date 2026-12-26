@@ -38,7 +38,9 @@ Password: admin
 
 Each interface and observation type has a separate history. For each nonempty sample, MadScan compares packets per second, KiB per second and average packet size. It starts with eight accepted examples, then uses the latest 60 accepted examples to calculate a moving median and median absolute deviation for each measurement. A deviation of four robust scale units triggers review. Minimum tolerances prevent tiny changes on quiet interfaces from dominating the comparison.
 
-A close match requires all three measurements to fall within the configured similarity tolerance in `core/baseline.py`. The most recent matching review takes priority. Unconfirmed repeats remain unconfirmed. Rule hits and unusual examples stay out of automatic training unless an administrator accepts them.
+A close match requires all three measurements to fall within the configured similarity tolerance in `core/baseline.py`. The most recent matching review takes priority, even if you reviewed an older observation last. Undoing that review restores the next applicable match. Earlier versions did not store review order, so existing labels keep their original observation order until reviewed again.
+
+Unconfirmed repeats remain unconfirmed. Rule hits and unusual examples stay out of automatic training unless an administrator accepts them. A normal match never suppresses a new rule alert.
 
 These are **traffic volume signals**. Similar rates can occur for unrelated reasons. The learner cannot establish malicious intent or identify individual connections from hourly counters. It never blocks traffic. During warm-up, unflagged examples may still include abnormal activity, so review the initial samples.
 
