@@ -345,6 +345,76 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
         self.assertEqual(web.load_stats(), stats)
 
+    def save_purge_fixture(self, name):
+        wrpcap(str(self.root / name), [packet(1), packet(1.5)])
+        web.save_report(name, "20261226-070000", "lan", 30, {"conn_per_sec": 2})
+        web.set_thresholds({"conn_per_sec": 999})
+
+    def remove_unlocked_fixture(self, path):
+        if Path(path) != self.root / "unlocked.pcap":
+            raise PermissionError
+        Path(path).unlink()
+
+    def test_failed_purge_keeps_saved_alerts_and_source_counts(self):
+        self.save_purge_fixture("locked.pcap")
+        before = web.load_stats()
+        with patch.object(web.os, "remove", side_effect=PermissionError):
+            result = self.client.post("/admin/purge_pcaps").get_json()
+        self.assertEqual(web.load_stats(), before)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["removed"], result["failed"]), (0, 1))
+        self.assertIn("Rule alerts · 1", self.client.get("/results").get_data(as_text=True))
+
+    def test_partial_purge_keeps_latest_report_when_only_tray_file_removed(self):
+        self.save_purge_fixture("locked.pcap")
+        before = web.load_stats()
+        wrpcap(str(self.root / "unlocked.pcap"), [packet(2)])
+        with patch.object(web.os, "remove", side_effect=self.remove_unlocked_fixture):
+            result = self.client.post("/admin/purge_pcaps").get_json()
+        self.assertEqual(web.load_stats(), before)
+        self.assertEqual((result["removed"], result["failed"]), (1, 1))
+
+    def test_partial_purge_preserves_older_scan_limits_and_learning(self):
+        web.memory.enable(True)
+        self.save_purge_fixture("keep.pcap")
+        self.save_purge_fixture("unlocked.pcap")
+        with patch.object(web.os, "remove", side_effect=self.remove_unlocked_fixture):
+            result = self.client.post("/admin/purge_pcaps").get_json()
+        overview = self.client.get("/").get_data(as_text=True)
+        self.assertIn("<span>Rule alerts</span><b>1</b>", overview)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["removed"], result["failed"]), (1, 1))
+        stats = web.load_stats()
+        self.assertEqual([h["file"] for h in stats["history"]], ["keep.pcap"])
+        self.assertNotIn("latest_report", stats)
+        self.assertEqual(stats["connections"], [])
+        self.assertIn(b"Saved limits", self.client.get("/results").data)
+
+        retry = self.client.post("/admin/purge_pcaps").get_json()
+        self.assertTrue(retry["ok"])
+        self.assertEqual((retry["removed"], retry["failed"]), (1, 0))
+        self.assertEqual(web.load_stats()["history"], [])
+        self.assertEqual(web.load_stats()["total_packets"], 4)
+        self.assertEqual(web.memory.status()["total"], 2)
+
+    def test_purge_does_not_clear_history_when_listing_fails(self):
+        self.save_purge_fixture("saved.pcap")
+        before = web.load_stats()
+        with patch.object(web.os, "scandir", side_effect=PermissionError):
+            result = self.client.post("/admin/purge_pcaps").get_json()
+        self.assertEqual(web.load_stats(), before)
+        self.assertFalse(result["ok"])
+        self.assertIn("error", result)
+
+    def test_purge_refuses_to_interrupt_analysis(self):
+        self.save_purge_fixture("analyzing.pcap")
+        with patch.dict(web.JOB, status="analyzing"), patch.object(web.os, "remove") as remove:
+            response = self.client.post("/admin/purge_pcaps")
+        remove.assert_not_called()
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.get_json()["ok"])
+        self.assertEqual(len(web.load_stats()["history"]), 1)
+
     def test_legacy_capture_and_empty_capture(self):
         wrpcap(str(self.root/"legacy.pcap"), [packet(5)])
         self.assertIn(b"legacy.pcap",self.client.get("/").data)
