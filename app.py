@@ -196,7 +196,7 @@ def save_stats(s):
     safe_write_json(STATS_PATH, s)
 
 # ---------- PCAP helpers ----------
-def list_pcap_files():
+def list_pcap_files(*, strict=False):
     entries = []
     try:
         with os.scandir(CAP_DIR) as directory:
@@ -207,8 +207,12 @@ def list_pcap_files():
                     if entry.is_file(follow_symlinks=False):
                         entries.append((entry.stat().st_mtime_ns, entry.name))
                 except OSError:
+                    if strict:
+                        raise
                     continue  # A missing or unreadable file should not hide the others.
     except OSError:
+        if strict:
+            raise
         return []
     # Use the filename as a stable tie-breaker across independent page loads.
     return [name for _, name in sorted(entries, reverse=True)]
@@ -653,20 +657,36 @@ def admin():
 @app.route("/admin/purge_pcaps", methods=["POST"])
 @admin_required
 def admin_purge_pcaps():
-    removed = 0
-    for f in list_pcap_files():
-        path = os.path.join(CAP_DIR, f)
+    # The scan worker enters "analyzing" under this lock before writing its PCAP and stats.
+    with JOB_LOCK:
+        if JOB["status"] == "analyzing":
+            return jsonify(ok=False, removed=0, error="A scan report is being saved. Try again shortly."), 409
         try:
-            os.remove(path)
-            removed += 1
-        except Exception:
-            pass
-    stats = load_stats()
-    stats.pop("latest_report", None)
-    stats["history"] = []
-    stats["connections"] = []
-    save_stats(stats)
-    return jsonify({"ok": True, "removed": removed})
+            files = list_pcap_files(strict=True)
+        except OSError:
+            return jsonify(ok=False, removed=0, error="Could not list captures. No files were removed."), 500
+
+        removed = 0
+        failed = set()
+        for name in files:
+            try:
+                os.remove(os.path.join(CAP_DIR, name))
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed.add(name)
+
+        if removed or not failed:
+            stats = load_stats()
+            history = stats.get("history", [])
+            latest = stats.get("latest_report") or (history[0] if history else {})
+            if latest.get("file") not in failed:
+                stats.pop("latest_report", None)
+                stats["connections"] = []
+            stats["history"] = [h for h in history if h.get("file") in failed]
+            save_stats(stats)
+        return jsonify(ok=not failed, removed=removed, failed=len(failed))
 
 @app.route("/admin/export_logs")
 @admin_required

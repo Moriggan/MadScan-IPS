@@ -81,9 +81,19 @@ document.getElementById('reset-job').addEventListener('click', async () => {
 });
 document.getElementById('purge').addEventListener('click', async () => {
   if (!confirm('Purge all PCAPs?')) return;
-  const r = await fetch('/admin/purge_pcaps', { method: 'POST' });
-  const j = await r.json();
-  alert('Removed: ' + (j.removed||0));
+  try {
+    const r = await fetch('/admin/purge_pcaps', { method: 'POST' });
+    const j = await r.json();
+    if (j.error) return alert(j.error);
+    let message = `Removed ${j.removed} ${j.removed === 1 ? 'capture' : 'captures'}.`;
+    if (j.failed) {
+      message += ` Could not remove ${j.failed}. Check file permissions and close any open captures before retrying.`;
+    }
+    alert(message);
+    if (j.removed) location.reload();
+  } catch {
+    alert('Could not confirm the cleanup result. Refresh the dashboard before retrying.');
+  }
 });
 document.getElementById('export').addEventListener('click', () => {
   location.href = '/admin/export_logs';
