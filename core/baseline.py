@@ -9,6 +9,7 @@ from statistics import median
 WARMUP = 8
 WINDOW = 60
 HOUR = 3600
+EVENTS_PER_PAGE = 20
 FEATURES = (("Packets/s", 1.0), ("KiB/s", 1.0), ("Bytes/packet", 32.0))
 
 
@@ -104,18 +105,37 @@ class Memory:
 
     def status(self):
         with self.db() as db:
-            state = dict(db.execute("SELECT enabled, started, checked, error FROM settings").fetchone())
-            state["total"], state["pending"] = db.execute(
-                "SELECT count(*), count(CASE WHEN accepted=0 AND label IS NULL THEN 1 END) FROM observations"
-            ).fetchone()
-            return state
+            return self._status(db)
+
+    @staticmethod
+    def _status(db):
+        state = dict(db.execute("SELECT enabled, started, checked, error FROM settings").fetchone())
+        state["total"], state["pending"] = db.execute(
+            "SELECT count(*), count(CASE WHEN accepted=0 AND label IS NULL THEN 1 END) FROM observations"
+        ).fetchone()
+        return state
 
     def events(self, pending=False, page=1):
-        where = "WHERE accepted=0 AND label IS NULL" if pending else ""
         with self.db() as db:
-            rows = db.execute(f"SELECT * FROM observations {where} ORDER BY id DESC LIMIT 21 OFFSET ?",
-                              ((page - 1) * 20,)).fetchall()
-            return [dict(row, values=json.loads(row["features"])) for row in rows[:20]], len(rows) > 20
+            return self._events(db, pending, page)
+
+    @staticmethod
+    def _events(db, pending, page):
+        where = "WHERE accepted=0 AND label IS NULL" if pending else ""
+        rows = db.execute(f"SELECT * FROM observations {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                          (EVENTS_PER_PAGE + 1, (page - 1) * EVENTS_PER_PAGE)).fetchall()
+        events = [dict(row, values=json.loads(row["features"])) for row in rows[:EVENTS_PER_PAGE]]
+        return events, len(rows) > EVENTS_PER_PAGE
+
+    def observation_page(self, pending, page):
+        # Keep counts and rows consistent if another reviewer clears the last page.
+        with self.db() as db:
+            state = self._status(db)
+            count = state["pending" if pending else "total"]
+            last = max(1, (count + EVENTS_PER_PAGE - 1) // EVENTS_PER_PAGE)
+            page = min(max(1, page), last)
+            events, more = self._events(db, pending, page)
+            return state, events, page, more
 
     def for_capture(self, filename):
         with self.db() as db:
@@ -124,7 +144,7 @@ class Memory:
     def page_for(self, event_id):
         with self.db() as db:
             newer = db.execute("SELECT count(*) FROM observations WHERE id>?", (event_id,)).fetchone()[0]
-            return 1 + newer // 20
+            return 1 + newer // EVENTS_PER_PAGE
 
     @staticmethod
     def _record(db, stream, interface, reference, now, packets, size, seconds, hits=0):
