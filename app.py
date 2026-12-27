@@ -10,6 +10,7 @@ import secrets
 import hashlib
 import sqlite3
 from datetime import datetime, timezone
+from tempfile import TemporaryDirectory
 from core import traffic
 from core.baseline import Memory, hourly_worker, WARMUP
 from core.traffic import packet_to_row
@@ -248,8 +249,9 @@ def capture_revision(path):
     return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "file_id": info.st_ino}
 
 
-def save_report(name, timestamp, iface, duration, limits):
-    path = os.path.join(CAP_DIR, name)
+def save_report(name, timestamp, iface, duration, limits, *, staged_path=None):
+    destination = os.path.join(CAP_DIR, name)
+    path = staged_path if staged_path is not None else destination
     # A change during analysis should invalidate the summary on the next view.
     revision = capture_revision(path)
     # Use the saved timestamps for both views, including their PCAP precision.
@@ -265,6 +267,8 @@ def save_report(name, timestamp, iface, duration, limits):
                  file=name, limits=report["limits"], rule_count=report["rule_count"])
     stats["history"] = [entry, *stats.get("history", [])[:199]]
     stats["latest_report"] = dict(file=name, revision=revision, summary=report)
+    if staged_path is not None:
+        os.replace(staged_path, destination)
     save_stats(stats)
     try:
         memory.capture(name, iface, duration, report)
@@ -346,9 +350,13 @@ def start_scan_thread(iface, duration_s, job_id, stop):
             socketio.emit("scan_progress", progress)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         name = f"scan-{ts}-{job_id}.pcap"
-        wrpcap(os.path.join(CAP_DIR, name), packets)
-        packets.clear()
-        report = save_report(name, ts, iface or "default", duration_s, limits)
+        # Stage on the same filesystem so one rename exposes the analyzed PCAP to all views.
+        with TemporaryDirectory(dir=CAP_DIR) as staging:
+            staged_path = os.path.join(staging, name)
+            wrpcap(staged_path, packets)
+            packets.clear()
+            report = save_report(name, ts, iface or "default", duration_s, limits,
+                                 staged_path=staged_path)
         final = dict(status="done", pcap_path=name, progress=100.0, captured=report["packets"])
     except Exception as exc:
         app.logger.exception("Scan failed")
