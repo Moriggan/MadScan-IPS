@@ -582,6 +582,81 @@ class WebTests(unittest.TestCase):
         self.assertEqual(web.memory.status()["total"], 1)
         self.assertEqual(web.memory.status()["pending"], 0)
 
+    def run_offline_job(self):
+        with patch.dict(web.JOB, id="offline", status="running"), \
+                patch.object(web, "AsyncSniffer") as source, patch.object(web, "socketio", None), \
+                patch.object(web, "time") as clock:
+            source.return_value.start.side_effect = lambda: source.call_args.kwargs["prn"](packet(3))
+            clock.monotonic.side_effect = [0, 6]
+            web.start_scan_thread("lan", 5, "offline", threading.Event())
+            return web.JOB.copy()
+
+    def test_capture_publication_hides_incomplete_writes(self):
+        wrpcap(str(self.root / "previous.pcap"), [packet(1)])
+        web.memory.enable(True)
+        visible = []
+
+        def interrupted(path, packets):
+            Path(path).write_bytes(b"partial")
+            visible.extend(web.list_pcap_files())
+            raise OSError("Interrupted write")
+
+        with patch.object(web, "wrpcap", side_effect=interrupted), self.assertLogs(web.app.logger):
+            job = self.run_offline_job()
+        self.assertEqual(job["error"], "Interrupted write")
+        self.assertEqual(visible, ["previous.pcap"])
+        self.assertEqual(list(self.root.rglob("*.pcap")), [self.root / "previous.pcap"])
+        self.assertEqual(web.load_stats()["scan_runs"], 0)
+        self.assertEqual(web.memory.status()["total"], 0)
+
+    def test_capture_publication_keeps_previous_report_if_analysis_fails(self):
+        path = self.root / "previous.pcap"
+        wrpcap(str(path), [packet(1)])
+        web.memory.enable(True)
+        web.save_report(path.name, "20261227-050000", "lan", 5, {})
+        before = web.load_stats()
+        with patch.object(web, "analyze_file", side_effect=ValueError("Invalid capture")), \
+                self.assertLogs(web.app.logger):
+            job = self.run_offline_job()
+        self.assertEqual(job["error"], "Invalid capture")
+        self.assertEqual(list(self.root.rglob("*.pcap")), [path])
+        self.assertEqual(web.load_stats(), before)
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertIn(b"file=previous.pcap", self.client.get("/").data)
+        self.assertIn(b"previous.pcap", self.client.get("/results").data)
+        with self.client.get("/export/pcap", buffered=True) as response:
+            self.assertEqual(response.data, path.read_bytes())
+
+    def test_capture_publication_failed_rename_leaves_no_record(self):
+        web.memory.enable(True)
+        with patch.object(web.os, "replace", side_effect=PermissionError("Rename failed")), \
+                self.assertLogs(web.app.logger):
+            job = self.run_offline_job()
+        self.assertEqual(job["error"], "Rename failed")
+        self.assertEqual(list(self.root.rglob("*.pcap")), [])
+        self.assertEqual(web.load_stats()["scan_runs"], 0)
+        self.assertEqual(web.memory.status()["total"], 0)
+
+    def test_capture_publication_waits_for_analysis_and_keeps_cache_valid(self):
+        visible = []
+        analyze = web.analyze_file
+
+        def inspect(path, limits):
+            visible.extend(web.list_pcap_files())
+            return analyze(path, limits)
+
+        web.memory.enable(True)
+        with patch.object(web, "analyze_file", side_effect=inspect):
+            job = self.run_offline_job()
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(visible, [])
+        name = job["pcap_path"]
+        self.assertEqual(web.list_pcap_files(), [name])
+        self.assertEqual(web.load_stats()["latest_report"]["revision"],
+                         web.capture_revision(self.root / name))
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertIsNotNone(web.memory.for_capture(name))
+
     def test_completed_and_cancelled_jobs(self):
         # Exercise the actual completion path using an in-memory fixture.
         class FakeSource:
