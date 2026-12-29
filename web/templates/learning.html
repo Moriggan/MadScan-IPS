@@ -5,6 +5,19 @@
 {% set admin = session.get('role') == 'admin' %}
 {% set view = 'pending' if pending else 'all' %}
 <div class="monitor">
+  {% if state is none %}
+  <section class="panel" role="alert">
+    <h1>Learning unavailable</h1>
+    <p>MadScan could not access its local learning database. You can still view saved captures and rule alerts.</p>
+    {% if request.method == 'POST' %}
+      <p>MadScan could not confirm your changes. Check their status before submitting again.</p>
+      <a class="btn" href="{{ url_for('learning') }}">Check learning status</a>
+    {% else %}
+      <a class="btn" href="{{ request.full_path if request.query_string else url_for('learning') }}">Try again</a>
+    {% endif %}
+    <a class="btn" href="{{ url_for('index') }}">Back to Overview</a>
+  </section>
+  {% else %}
   <div class="barline">
     <div><h1>Local learning <span class="chip {{ 'on' if state.enabled }}">{{ 'On' if state.enabled else 'Off' }}</span></h1>
       <p>Automatic hourly reviews and completed web scans</p></div>
@@ -63,5 +76,6 @@
                url_for('learning', page=page-1, view=view) if page > 1) }}
     {% endif %}
   </section>
+  {% endif %}
 </div>
 {% endblock %}

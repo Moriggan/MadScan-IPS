@@ -278,6 +278,62 @@ class WebTests(unittest.TestCase):
         web.export_to_json(str(self.root/name), str(self.root/"test.json"))
         self.assertEqual(json.loads((self.root/"test.json").read_text())[1]["time"], 0.125)
 
+    def test_learning_outage_keeps_overview_and_results_available(self):
+        name = "saved.pcap"
+        web.memory.enable(True)
+        wrpcap(str(self.root / name), [packet(1), packet(1.5)])
+        web.save_report(name, "20261229-050000", "lan", 5, {"conn_per_sec": 2})
+        web.set_thresholds({"conn_per_sec": 999})
+        before = web.load_stats()
+        # A directory cannot be opened as a SQLite file, even with elevated permissions.
+        with patch.object(web, "memory", Memory(self.root)), \
+                patch.dict(web.app.config, PROPAGATE_EXCEPTIONS=False), self.assertLogs(web.app.logger):
+            for url in ("/", "/results"):
+                with self.subTest(url=url):
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(b"Learning unavailable", response.data)
+                    self.assertIn(b"<span>Rule alerts</span><b>1</b>", response.data)
+                    self.assertNotIn(b"Memory #", response.data)
+        self.assertEqual(web.load_stats(), before)
+        self.assertEqual(web.memory.status()["total"], 1)
+        self.assertIn(b"Memory #1", self.client.get("/").data)
+        self.assertIn(b"Memory #1", self.client.get("/results").data)
+
+    def test_learning_outage_does_not_show_an_empty_or_disabled_learner(self):
+        with patch.object(web.memory, "status", side_effect=PermissionError("private path")), \
+                patch.dict(web.app.config, PROPAGATE_EXCEPTIONS=False), self.assertLogs(web.app.logger):
+            response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Ready for your first", response.data)
+        self.assertIn(b"Learning unavailable", response.data)
+        self.assertNotIn(b"0 observations", response.data)
+        self.assertNotIn(b">Off</span>", response.data)
+        self.assertNotIn(b"private path", response.data)
+
+    def test_learning_outage_returns_retry_page_for_reads_and_writes(self):
+        web.memory.enable(True)
+        web.memory.capture("saved.pcap", "lan", 5, dict(packets=5, bytes=100, untimed=0, rule_count=1))
+        with patch.object(web, "memory", Memory(self.root)), \
+                patch.dict(web.app.config, PROPAGATE_EXCEPTIONS=False), self.assertLogs(web.app.logger):
+            for url, data in (("/learning", None), ("/learning?sample=1", None),
+                              ("/learning/settings", {"action": "pause"}),
+                              ("/learning/1/review", {"label": "normal"})):
+                with self.subTest(url=url):
+                    response = self.client.get(url) if data is None else self.client.post(url, data=data)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertIn(b"Learning unavailable", response.data)
+                    if data is None:
+                        self.assertIn(f'href="{url}">Try again'.encode(), response.data)
+                    else:
+                        self.assertIn(b'href="/learning">Check learning status', response.data)
+                        self.assertIn(b"could not confirm your changes", response.data)
+                    self.assertNotIn(b"Review saved", response.data)
+                    self.assertNotIn(b"Enable learning", response.data)
+        self.assertTrue(web.memory.status()["enabled"])
+        self.assertEqual(web.memory.status()["pending"], 1)
+        self.assertIn(b"Mark normal", self.client.get("/learning").data)
+
     def test_ipv6_protocol_link_matches_the_overview(self):
         name = "mixed.pcap"
         wrpcap(str(self.root / name), [packet(1), ipv6_packet(1)])
