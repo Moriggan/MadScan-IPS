@@ -362,6 +362,22 @@ def start_scan_thread(iface, duration_s, job_id, stop):
         socketio.emit("scan_complete", result)
 
 
+def report_learning(name, *, include_status=False):
+    """Keep saved packet reports usable when optional learning storage is offline."""
+    try:
+        event = memory.for_capture(name) if name else None
+        return event, memory.status() if include_status else None
+    except (OSError, sqlite3.Error):
+        app.logger.exception("Could not read learning data for the report")
+        flash("Learning unavailable. MadScan could not read its local learning database.", "danger")
+        return None, None
+
+
+def learning_unavailable():
+    app.logger.exception("Could not access the learning database")
+    return render_template("learning.html", state=None), 503
+
+
 # ---------- Routes ----------
 @app.route("/")
 @login_required
@@ -370,11 +386,10 @@ def index():
     files = list_pcap_files()
     available = set(files)
     history = [h for h in stats.get("history", []) if h.get("file") in available]
-    latest = capture_metadata(history, files[0]) if files else None
+    name = files[0] if files else None
+    latest = capture_metadata(history, name) if name else None
     report = None
-    event = None
     if latest:
-        name = latest["file"]
         path = os.path.join(CAP_DIR, name)
         cached = stats.get("latest_report", {})
         try:
@@ -384,9 +399,9 @@ def index():
                 report, _, _, _ = analyze_file(path, latest.get("limits") or get_thresholds())
         except Exception as exc:
             flash(f"Could not read the latest capture: {exc}", "danger")
-        event = memory.for_capture(name)
+    event, state = report_learning(name, include_status=True)
     return render_template("index.html", stats=stats, history=history[:10], latest=latest,
-                           report=report, event=event, learning=memory.status())
+                           report=report, event=event, learning=state)
 
 
 @app.get("/learning")
@@ -395,9 +410,12 @@ def learning():
     page = max(1, request.args.get("page", 1, type=int))
     pending = request.args.get("view") == "pending"
     sample = request.args.get("sample", type=int)
-    if sample and not pending:
-        page = memory.page_for(sample)
-    state, events, current_page, more = memory.observation_page(pending, page)
+    try:
+        if sample and not pending:
+            page = memory.page_for(sample)
+        state, events, current_page, more = memory.observation_page(pending, page)
+    except (OSError, sqlite3.Error):
+        return learning_unavailable()
     if current_page != page:
         return redirect(url_for("learning", view="pending" if pending else "all", page=current_page))
     available = set(list_pcap_files())
@@ -413,7 +431,10 @@ def learning_settings():
     action = request.form.get("action")
     if action not in ("enable", "pause"):
         abort(400)
-    memory.enable(action == "enable")
+    try:
+        memory.enable(action == "enable")
+    except (OSError, sqlite3.Error):
+        return learning_unavailable()
     return redirect(url_for("learning"))
 
 
@@ -423,7 +444,11 @@ def review(event_id):
     label = request.form.get("label")
     if label not in ("normal", "suspicious", "undo"):
         abort(400)
-    if not memory.review(event_id, None if label == "undo" else label):
+    try:
+        saved = memory.review(event_id, None if label == "undo" else label)
+    except (OSError, sqlite3.Error):
+        return learning_unavailable()
+    if not saved:
         abort(404)
     flash("Review saved. Future comparisons will use this feedback.", "success")
     if request.form.get("view") == "pending":
@@ -565,9 +590,10 @@ def results():
     pages = max(1, (total + traffic.PAGE_SIZE - 1) // traffic.PAGE_SIZE)
     if page > pages:
         return redirect(url_for("results", file=name, proto=proto_filter, page=pages))
+    event, _ = report_learning(name)
     return render_template("results.html", file=name, rows=rows, total=total, page=page,
                            pages=pages, report=report, proto_filter=proto_filter,
-                           event=memory.for_capture(name), saved_limits=bool(saved.get("limits")))
+                           event=event, saved_limits=bool(saved.get("limits")))
 
 
 def export_source():

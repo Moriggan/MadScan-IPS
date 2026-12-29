@@ -59,12 +59,14 @@
       <p>Completed scans show packet activity, protocols and rule alerts here.</p></section>
   {% endif %}
 
+  {% if learning is not none %}
   <section class="panel learning-line">
     <div><h2>Local learning <span class="chip {{ 'on' if learning.enabled }}">{{ 'On' if learning.enabled else 'Off' }}</span></h2>
     <p>{{ learning.total|number }} observations &nbsp;·&nbsp; {{ learning.pending|number }} awaiting review
     {% if learning.error %} · {{ learning.error }}{% elif learning.enabled %} · {{ 'Last hourly check ' ~ learning.checked|utc if learning.checked else 'Waiting for the first full hour' }}{% endif %}</p></div>
     <a href="{{ url_for('learning', view='pending' if learning.pending else 'all') }}">{{ 'Review alerts' if learning.pending else 'Manage learning' }} →</a>
   </section>
+  {% endif %}
   <section class="panel">
     <div class="barline"><h2>Recent captures</h2><span class="sub">{{ stats.scan_runs|number }} scans · {{ stats.total_packets|number }} lifetime packets</span></div>
     {% if history %}
