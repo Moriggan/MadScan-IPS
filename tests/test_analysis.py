@@ -467,6 +467,79 @@ class WebTests(unittest.TestCase):
             raise PermissionError
         Path(path).unlink()
 
+    def test_history_outage_does_not_replace_existing_totals_after_a_read_error(self):
+        self.save_purge_fixture("first.pcap")
+        original = Path(web.STATS_PATH).read_bytes()
+        wrpcap(str(self.root / "second.pcap"), [packet(2)])
+        web.memory.enable(True)
+
+        def deny_history_read(path, mode="r", **kwargs):
+            if path == web.STATS_PATH and mode == "r":
+                raise PermissionError("temporary read failure")
+            return open(path, mode, **kwargs)
+
+        with patch.object(web, "open", deny_history_read, create=True):
+            with self.assertRaisesRegex(RuntimeError, "Scan history unavailable"):
+                web.save_report("second.pcap", "20261230-050000", "lan", 5, {})
+        self.assertEqual(Path(web.STATS_PATH).read_bytes(), original)
+        self.assertEqual(web.memory.status()["total"], 0)
+        web.save_report("second.pcap", "20261230-050000", "lan", 5, {})
+        self.assertEqual(web.load_stats()["total_packets"], 3)
+        self.assertEqual(web.memory.status()["total"], 1)
+
+    def test_history_outage_stops_cleanup_before_removing_any_capture(self):
+        self.save_purge_fixture("keep.pcap")
+        for data in (b'{"history":', b'{"history":null}', b'[]'):
+            with self.subTest(data=data):
+                Path(web.STATS_PATH).write_bytes(data)
+                with patch.object(web.os, "remove") as remove:
+                    response = self.client.post("/admin/purge_pcaps")
+                remove.assert_not_called()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.get_json()["removed"], 0)
+                self.assertEqual(Path(web.STATS_PATH).read_bytes(), data)
+
+    def test_history_outage_reports_use_current_limits_without_fake_totals(self):
+        self.save_purge_fixture("saved.pcap")
+        history = Path(web.STATS_PATH)
+        original = history.read_bytes()
+        history.write_bytes(b'{"history":')
+        for url in ("/", "/results"):
+            with self.subTest(url=url):
+                page = self.client.get(url)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(b"Scan history unavailable", page.data)
+                self.assertIn(b"<span>Rule alerts</span><b>0</b>", page.data)
+                self.assertNotIn(b"0 lifetime packets", page.data)
+        with patch.object(web, "db_conn") as connect:
+            connect.return_value.cursor.return_value.fetchall.return_value = []
+            admin = self.client.get("/admin")
+        self.assertEqual(admin.status_code, 200)
+        self.assertIn(b"Scan history unavailable", admin.data)
+        self.assertNotIn(b"No connections captured yet", admin.data)
+        self.assertEqual(history.read_bytes(), b'{"history":')
+        history.write_bytes(original)
+        self.assertIn(b"<span>Rule alerts</span><b>1</b>", self.client.get("/").data)
+        self.assertIn(b"Saved limits", self.client.get("/results").data)
+
+    def test_history_outage_does_not_start_a_scan(self):
+        Path(web.STATS_PATH).write_bytes(b'{"history":')
+        with patch.dict(web.JOB, status="idle"), patch.object(web.threading, "Thread") as worker:
+            response = self.client.post("/api/scan/start", json={"duration": 5})
+            worker.assert_not_called()
+            self.assertEqual(web.JOB["status"], "idle")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Scan history unavailable", response.get_json()["error"])
+
+    def test_missing_history_and_older_stats_are_still_supported(self):
+        self.assertFalse(Path(web.STATS_PATH).exists())
+        self.assertNotIn(b"Scan history unavailable", self.client.get("/").data)
+        web.save_stats({"total_packets": 17, "scan_runs": 3, "custom": "kept"})
+        self.save_purge_fixture("first.pcap")
+        stats = web.load_stats()
+        self.assertEqual((stats["total_packets"], stats["scan_runs"]), (19, 4))
+        self.assertEqual(stats["custom"], "kept")
+
     def test_failed_purge_keeps_saved_alerts_and_source_counts(self):
         self.save_purge_fixture("locked.pcap")
         before = web.load_stats()

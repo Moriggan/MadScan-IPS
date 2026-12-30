@@ -66,6 +66,7 @@
     <a href="{{ url_for('learning', view='pending' if learning.pending else 'all') }}">{{ 'Review alerts' if learning.pending else 'Manage learning' }} →</a>
   </section>
   <section class="panel">
+    {% if stats %}
     <div class="barline"><h2>Recent captures</h2><span class="sub">{{ stats.scan_runs|number }} scans · {{ stats.total_packets|number }} lifetime packets</span></div>
     {% if history %}
     <div class="scroll"><table class="history">
@@ -77,6 +78,7 @@
       {% endfor %}</tbody>
     </table></div>
     {% else %}<p>No completed web scans in history.</p>{% endif %}
+    {% else %}<p>Recent scans and lifetime totals are unavailable.</p>{% endif %}
   </section>
 </div>
 {% endblock %}
