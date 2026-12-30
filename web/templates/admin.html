@@ -47,6 +47,7 @@
 
     <div class="card">
       <h3>Stats</h3>
+      {% if stats %}
       <div class="stat"><div class="label">Total Packets</div><div class="value">{{ stats.total_packets }}</div></div>
       <div class="stat"><div class="label">Scan Runs</div><div class="value">{{ stats.scan_runs }}</div></div>
       <div class="stat"><div class="label">Rule alerts since upgrade</div><div class="value">{{ stats.rule_hits|default(0) }}</div></div>
@@ -61,6 +62,8 @@
           {% endfor %}
         </ul>
       </div>
+
+      {% else %}<p>Scan totals and top sources are unavailable.</p>{% endif %}
 
       <h3 style="margin-top:12px;">Tools</h3>
       <div style="display:flex;gap:8px;">

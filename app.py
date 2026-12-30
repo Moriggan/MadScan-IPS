@@ -188,9 +188,35 @@ def save_last_scan(iface, duration, bpf_filter=""):
 def get_last_scan():
     return load_config().get("last_scan")
 
+class ScanHistoryUnavailable(RuntimeError):
+    """Existing scan history could not be read safely."""
+
+
 def load_stats():
-    default = {"total_packets":0,"malicious":0,"scan_runs":0,"max_packets_in_run":0,"history":[], "connections":[]}
-    return load_json_or_default(STATS_PATH, default)
+    default = dict(total_packets=0, malicious=0, scan_runs=0, max_packets_in_run=0,
+                   history=[], connections=[])
+    try:
+        with open(STATS_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            raise ValueError("Expected a scan statistics object")
+        history = saved.get("history", [])
+        if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
+            raise ValueError("Invalid capture history")
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as exc:
+        app.logger.warning("Could not read scan history: %s", exc)
+        raise ScanHistoryUnavailable("Scan history unavailable. Check stats.json and try again.") from exc
+    return {**default, **saved}
+
+
+def report_stats():
+    try:
+        return load_stats()
+    except ScanHistoryUnavailable:
+        flash("Scan history unavailable. Reports are using current alert thresholds.", "danger")
+        return {}
 
 def save_stats(s):
     safe_write_json(STATS_PATH, s)
@@ -366,7 +392,7 @@ def start_scan_thread(iface, duration_s, job_id, stop):
 @app.route("/")
 @login_required
 def index():
-    stats = load_stats()
+    stats = report_stats()
     files = list_pcap_files()
     available = set(files)
     history = [h for h in stats.get("history", []) if h.get("file") in available]
@@ -550,7 +576,7 @@ def results():
         return redirect(url_for("scan"))
 
     name = os.path.basename(target)
-    history = load_stats().get("history", [])
+    history = report_stats().get("history", [])
     saved = capture_metadata(history, name)
     limits = saved.get("limits") or get_thresholds()
     page = max(1, request.args.get("page", 1, type=int))
@@ -650,7 +676,7 @@ def admin():
     cur.execute("SELECT id, username, role, active, created_at FROM users ORDER BY id ASC")
     users = cur.fetchall()
     con.close()
-    stats = load_stats()
+    stats = report_stats()
     live_connections = stats.get("connections", [])[:20]
     return render_template("admin.html", users=users, stats=stats, live_connections=live_connections)
 
@@ -662,7 +688,10 @@ def admin_purge_pcaps():
         if JOB["status"] == "analyzing":
             return jsonify(ok=False, removed=0, error="A scan report is being saved. Try again shortly."), 409
         try:
+            stats = load_stats()
             files = list_pcap_files(strict=True)
+        except ScanHistoryUnavailable as exc:
+            return jsonify(ok=False, removed=0, error=str(exc)), 503
         except OSError:
             return jsonify(ok=False, removed=0, error="Could not list captures. No files were removed."), 500
 
@@ -678,7 +707,6 @@ def admin_purge_pcaps():
                 failed.add(name)
 
         if removed or not failed:
-            stats = load_stats()
             history = stats.get("history", [])
             latest = stats.get("latest_report") or (history[0] if history else {})
             if latest.get("file") not in failed:
@@ -720,6 +748,10 @@ def api_scan_start():
     with JOB_LOCK:
         if JOB["status"] in ("running", "analyzing"):
             return jsonify({"ok": False, "error": "Scan already running"}), 400
+        try:
+            load_stats()  # Check before starting and read again when the scan finishes.
+        except ScanHistoryUnavailable as exc:
+            return jsonify(ok=False, error=str(exc)), 503
         save_last_scan(iface, duration, data.get("filter") or "")
         STOP_EVENT = threading.Event()
         JOB.update({
