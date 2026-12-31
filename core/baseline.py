@@ -210,6 +210,7 @@ def hourly_worker(memory, stop, logger):
             try:
                 with memory.db() as db:
                     db.execute("UPDATE settings SET error='Hourly review unavailable. Retrying in one minute.'")
-            except sqlite3.Error:
+            except (OSError, sqlite3.Error):
+                # The database directory itself may be unavailable. Keep retrying.
                 logger.exception("Could not record worker status")
         stop.wait(60)
