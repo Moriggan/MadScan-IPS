@@ -7,14 +7,14 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scapy.all import Ether, IP, IPv6, UDP, TCP, Raw, PcapWriter, wrpcap
 from scapy.utils import EDecimal
 
 import app as web
 from core import traffic
-from core.baseline import Memory, HOUR, WARMUP
+from core.baseline import Memory, HOUR, WARMUP, hourly_worker
 
 
 def packet(t, udp=False, src="192.0.2.18"):
@@ -138,6 +138,31 @@ class MemoryTests(unittest.TestCase):
             list(pool.map(lambda _: self.memory.tick(lambda: {"lan":[10,22,103,204]}, HOUR),
                           range(3)))
         self.assertEqual(self.memory.status()["total"], 1)
+
+    def test_hourly_worker_retries_when_the_database_directory_is_unavailable(self):
+        self.memory.tick(lambda: {"lan": [10, 20, 1000, 2000]}, 0)
+        # A regular file in place of a directory prevents both database opens.
+        self.memory.path = self.db / "unavailable.sqlite3"
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+
+        def restore_storage(seconds):
+            self.assertEqual(seconds, 60)
+            self.memory.path = self.db
+
+        stop.wait.side_effect = restore_storage
+        with patch("core.baseline.time") as clock, patch("core.baseline.local_counters") as read:
+            clock.time.side_effect = [HOUR, HOUR + 60]
+            read.return_value = {"lan": [3670, 20, 367000, 2000]}
+            hourly_worker(self.memory, stop, Mock())
+
+        read.assert_called_once_with()
+        reopened = Memory(self.db)
+        state = reopened.status()
+        self.assertEqual((state["checked"], state["total"]), (HOUR + 60, 1))
+        self.assertIsNone(state["error"])
+        event = reopened.events()[0][0]
+        self.assertEqual((event["stream"], event["values"][0]), ("Hourly", 1.0))
 
     def test_hourly_learning(self):
         now = 0
