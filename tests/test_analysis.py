@@ -313,6 +313,48 @@ class WebTests(unittest.TestCase):
         self.assertFalse(web.memory.status()["enabled"])
         self.assertNotIn(b"Enable learning",self.client.get("/learning").data)
 
+    def assert_scan_rejected(self, **request):
+        with patch.dict(web.JOB, status="idle"), patch.object(web, "STOP_EVENT") as stop, \
+                patch.object(web.threading, "Thread") as worker:
+            before = web.JOB.copy()
+            response = self.client.post("/api/scan/start", **request)
+            worker.assert_not_called()
+            self.assertEqual(web.JOB, before)
+            self.assertIs(web.STOP_EVENT, stop)
+            self.assertFalse(Path(web.CONFIG_PATH).exists())
+            self.assertEqual(response.status_code, 400)
+            self.assertFalse(response.get_json()["ok"])
+            self.assertTrue(response.get_json()["error"])
+
+    def test_scan_start_rejects_invalid_durations_without_using_the_default(self):
+        for duration in (0, -1, 86401, None, False, True, 1.9, 86400.5, "", "0", "5.5", [], {}):
+            with self.subTest(duration=duration):
+                self.assert_scan_rejected(json={"duration": duration})
+        self.assert_scan_rejected(data={"duration": ""})
+        self.assert_scan_rejected(data='{"duration":1e999}', content_type="application/json")
+
+    def test_scan_start_rejects_malformed_requests_before_changing_settings(self):
+        for body in ('{"duration":', 'null', '[]', '[5]', '"lan"', '{"interface": 42}'):
+            with self.subTest(body=body):
+                self.assert_scan_rejected(data=body, content_type="application/json")
+        self.assert_scan_rejected(data='{"duration": 0}', content_type="text/plain")
+
+    def test_scan_start_keeps_defaults_and_valid_duration_boundaries(self):
+        for request, duration, iface in (
+            ({}, 30, ""), ({"json": {}}, 30, ""), ({"json": {"duration": 1}}, 1, ""),
+            ({"json": {"duration": 5.0}}, 5, ""),
+            ({"json": {"interface": "lan", "duration": "15"}}, 15, "lan"),
+            ({"data": {"duration": "86400"}}, 86400, ""),
+        ):
+            with self.subTest(request=request), patch.dict(web.JOB, status="idle"), \
+                    patch.object(web, "STOP_EVENT"), patch.object(web.threading, "Thread") as worker:
+                response = self.client.post("/api/scan/start", **request)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["job"]["duration"], duration)
+                self.assertEqual(web.get_last_scan()["duration"], duration)
+                self.assertEqual(worker.call_args.kwargs["args"][:2], (iface, duration))
+                worker.return_value.start.assert_called_once_with()
+
     def test_newer_tray_capture_supersedes_cached_web_scan_on_overview(self):
         web_scan = self.root / "web.pcap"
         tray = self.root / "20261217_080000_agent.pcap"
