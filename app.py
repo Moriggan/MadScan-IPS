@@ -709,14 +709,33 @@ def admin_export_logs():
 @login_required
 def api_scan_start():
     global STOP_EVENT
-    data = request.get_json(silent=True) or request.form
-    iface = (data.get("interface") or "").strip()
+    if request.is_json:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(ok=False, error="Expected a JSON object with scan settings."), 400
+    else:
+        data = request.form
+        if not data and request.content_length:
+            return jsonify(ok=False, error="Send scan settings as JSON or form fields."), 400
+    # Never start an unfiltered capture when the caller requested a narrower one.
+    filters = [data.get("filter")] if request.is_json else data.getlist("filter")
+    if any(value not in (None, "") for value in filters):
+        return jsonify(ok=False, error="Capture filters are unsupported. No scan was started."), 400
+    iface = data.get("interface", "")
+    if not isinstance(iface, str):
+        return jsonify(ok=False, error="Invalid interface"), 400
+    iface = iface.strip()
+    duration = data.get("duration", 30)
     try:
-        duration = int(data.get("duration") or 30)
-        if not 1 <= duration <= 86400:
+        if isinstance(duration, str) and duration.strip().isdecimal():
+            duration = int(duration)
+        elif isinstance(duration, float) and duration.is_integer():
+            duration = int(duration)
+        # Booleans are a subclass of int, but are never valid durations.
+        if type(duration) is not int or not 1 <= duration <= 86400:
             raise ValueError
-    except (ValueError, TypeError):
-        return jsonify(ok=False, error="Invalid duration"), 400
+    except ValueError:
+        return jsonify(ok=False, error="Use a whole number of seconds from 1 to 86400."), 400
     with JOB_LOCK:
         if JOB["status"] in ("running", "analyzing"):
             return jsonify({"ok": False, "error": "Scan already running"}), 400
