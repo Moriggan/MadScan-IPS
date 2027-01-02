@@ -717,6 +717,10 @@ def api_scan_start():
         data = request.form
         if not data and request.content_length:
             return jsonify(ok=False, error="Send scan settings as JSON or form fields."), 400
+    # Never start an unfiltered capture when the caller requested a narrower one.
+    filters = [data.get("filter")] if request.is_json else data.getlist("filter")
+    if any(value not in (None, "") for value in filters):
+        return jsonify(ok=False, error="Capture filters are unsupported. No scan was started."), 400
     iface = data.get("interface", "")
     if not isinstance(iface, str):
         return jsonify(ok=False, error="Invalid interface"), 400

@@ -323,8 +323,17 @@ class WebTests(unittest.TestCase):
             self.assertIs(web.STOP_EVENT, stop)
             self.assertFalse(Path(web.CONFIG_PATH).exists())
             self.assertEqual(response.status_code, 400)
-            self.assertFalse(response.get_json()["ok"])
-            self.assertTrue(response.get_json()["error"])
+            body = response.get_json()
+            self.assertFalse(body["ok"])
+            self.assertTrue(body["error"])
+            return body["error"]
+
+    def test_scan_start_rejects_filters_the_worker_cannot_apply(self):
+        for request in ({"json": {"filter": "udp"}}, {"data": {"filter": "udp"}},
+                        {"data": {"filter": ["", "udp"]}}, {"json": {"filter": ["udp"]}}):
+            with self.subTest(request=request):
+                error = self.assert_scan_rejected(**request)
+                self.assertIn("Capture filters", error)
 
     def test_scan_start_rejects_invalid_durations_without_using_the_default(self):
         for duration in (0, -1, 86401, None, False, True, 1.9, 86400.5, "", "0", "5.5", [], {}):
@@ -343,6 +352,8 @@ class WebTests(unittest.TestCase):
         for request, duration, iface in (
             ({}, 30, ""), ({"json": {}}, 30, ""), ({"json": {"duration": 1}}, 1, ""),
             ({"json": {"duration": 5.0}}, 5, ""),
+            ({"json": {"filter": None}}, 30, ""),
+            ({"data": {"filter": ""}}, 30, ""),
             ({"json": {"interface": "lan", "duration": "15"}}, 15, "lan"),
             ({"data": {"duration": "86400"}}, 86400, ""),
         ):
@@ -352,6 +363,7 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json()["job"]["duration"], duration)
                 self.assertEqual(web.get_last_scan()["duration"], duration)
+                self.assertEqual(web.get_last_scan()["filter"], "")
                 self.assertEqual(worker.call_args.kwargs["args"][:2], (iface, duration))
                 worker.return_value.start.assert_called_once_with()
 

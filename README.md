@@ -4,6 +4,7 @@ A local Flask dashboard for reviewing network activity, saved captures and unusu
 
 ## Dashboard
 
+- **Scan** records traffic on the selected interface for the chosen duration. Web scans do not support capture filters. If a request specifies a filter, MadScan rejects it before starting the scan. You can filter the packet table afterward in Results.
 - **Overview** and **Results** open the most recently modified PCAP, including tray captures. Overview shows its timeline and protocol shares. The recent scans table and lifetime totals cover web scans only.
 - **Results** shows capture-wide alerts and a packet table with protocol filters. Follow a protocol from Overview or use the selector in Results. Filters apply before pagination. CSV, JSON and PCAP exports cover the whole capture.
 - **Learning** manages an optional local baseline and a review queue. No pretrained model, API key or cloud service is required.
